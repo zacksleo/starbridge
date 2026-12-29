@@ -1309,22 +1309,9 @@ impl ClientApp {
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
             }
-            let (server_url, current_prepared_ver) = {
+            let current_prepared_ver = {
                 let guard = self.inner.read().await;
-                let url = guard
-                    .session
-                    .as_ref()
-                    .map(|s| s.server_url.clone())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        if guard.config.server_url.is_empty() {
-                            None
-                        } else {
-                            Some(guard.config.server_url.clone())
-                        }
-                    });
-                let prepared = guard.prepared_update.as_ref().map(|p| p.version.clone());
-                (url, prepared)
+                guard.prepared_update.as_ref().map(|p| p.version.clone())
             };
             let current_ver = current_prepared_ver
                 .as_deref()
@@ -1333,18 +1320,14 @@ impl ClientApp {
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(install_dir) = updater::detect_install_dir(&exe) {
                     let can_write = updater::can_write_install_dir(&install_dir);
-                    let sources = updater::build_manifest_sources(
-                        server_url.as_deref(),
-                        &updater::github_manifest_url(),
-                    );
-                    let (direct_http, proxy_http) = updater::build_update_http_clients();
+                    let manifest_url = updater::github_manifest_url();
+                    let update_http = updater::build_update_http_client();
                     let inner_for_cb = self.inner.clone();
-                    match updater::check_and_prepare_update_with_routes(
-                        &direct_http,
-                        proxy_http.as_ref(),
+                    match updater::check_and_prepare_update(
+                        &update_http,
                         current_ver,
                         platform_key,
-                        &sources,
+                        &manifest_url,
                         &self.root,
                         &install_dir,
                         can_write,

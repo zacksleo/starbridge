@@ -1,4 +1,4 @@
-//! 客户端自研双源自动更新器（自建服务端中转 + GitHub Releases 直连）。
+//! 客户端自研自动更新器（以 GitHub Releases 为唯一源，跟随系统当前代理）。
 //!
 //! 核心约束：
 //! - 绝不在后台静默杀掉或重启正在运行的常驻进程；
@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use starbridge_protocol::{
-    DEFAULT_GITHUB_UPDATE_MANIFEST_URL, UpdateAsset, UpdateManifest, is_newer_version, now_unix,
+    DEFAULT_GITHUB_UPDATE_MANIFEST_URL, UpdateManifest, is_newer_version, now_unix,
 };
 use std::{
     fs,
@@ -24,7 +24,7 @@ pub struct UpdateStatusView {
     /// `"idle"` | `"downloading"` | `"ready_to_restart"` | `"needs_elevation"` | `"error"`
     pub status: String,
     pub version: String,
-    /// `"server"` | `"github"` | `""`
+    /// `"github"` | `""`
     pub source: String,
     pub needs_elevation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,218 +646,43 @@ fn detect_os_proxy_url() -> Option<String> {
     None
 }
 
-/// 构建自动更新专用的双路由 HTTP 客户端：`(直连客户端, 可选系统代理客户端)`。
-pub fn build_update_http_clients() -> (reqwest::Client, Option<reqwest::Client>) {
+/// 构建自动更新专用的 HTTP 客户端：检测到系统代理时直接使用系统代理，否则直连。
+pub fn build_update_http_client() -> reqwest::Client {
     let ua = format!("starbridge-client/{}", env!("CARGO_PKG_VERSION"));
-    let direct = reqwest::Client::builder()
+    if let Some(proxy_url) = detect_system_proxy_url() {
+        if let Ok(proxy_cfg) = reqwest::Proxy::all(&proxy_url) {
+            if let Ok(client) = reqwest::Client::builder()
+                .proxy(proxy_cfg)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(60))
+                .user_agent(&ua)
+                .build()
+            {
+                tracing::debug!(proxy = %proxy_url, "自动更新器已检测到系统代理，将通过系统代理访问 GitHub");
+                return client;
+            }
+        }
+    }
+
+    reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(60))
         .user_agent(&ua)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let proxy = detect_system_proxy_url().and_then(|proxy_url| {
-        let proxy_cfg = reqwest::Proxy::all(&proxy_url).ok()?;
-        let client = reqwest::Client::builder()
-            .proxy(proxy_cfg)
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .user_agent(&ua)
-            .build()
-            .ok()?;
-        tracing::debug!(proxy = %proxy_url, "自动更新器已检测到系统代理，启用直连+代理双路由测速");
-        Some(client)
-    });
-
-    (direct, proxy)
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// 组装双源检查列表：优先自建服务端中转（国内直连稳定），其次 GitHub Releases 直连。
-pub fn build_manifest_sources(
-    server_url: Option<&str>,
-    github_url: &str,
-) -> Vec<(String, String)> {
-    let mut sources = Vec::new();
-    if let Some(srv) = server_url.map(str::trim).filter(|s| !s.is_empty()) {
-        sources.push((
-            "server".to_string(),
-            format!("{}/api/v1/updates/latest.json", srv.trim_end_matches('/')),
-        ));
-    }
-    let gh = github_url.trim();
-    if !gh.is_empty() {
-        sources.push(("github".to_string(), gh.to_string()));
-    }
-    sources
-}
-
-#[derive(Clone)]
-struct DownloadTrack {
-    source_name: String,
-    via_proxy: bool,
-    download_url: String,
-    manifest: UpdateManifest,
-    asset: UpdateAsset,
-}
-
-impl DownloadTrack {
-    fn route_label(&self) -> String {
-        if self.via_proxy {
-            format!("{}(proxy)", self.source_name)
-        } else {
-            format!("{}(direct)", self.source_name)
-        }
-    }
-}
-
-/// 短时测速参数：最多等待 4 秒，或任一赛道率先读满 512 KB 立即定胜负。
-const RACE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-const RACE_PROBE_TARGET_BYTES: u64 = 512 * 1024;
-
-/// 并发短时测速并按速度降序排列下载赛道（单赛道时直接返回，不产生额外开销）。
-async fn rank_tracks_by_speed(
-    direct_http: &reqwest::Client,
-    proxy_http: Option<&reqwest::Client>,
-    tracks: Vec<DownloadTrack>,
-) -> Vec<DownloadTrack> {
-    if tracks.len() <= 1 {
-        return tracks;
-    }
-    let mut join_set: tokio::task::JoinSet<(usize, u64, u128, bool)> = tokio::task::JoinSet::new();
-    for (idx, track) in tracks.iter().enumerate() {
-        let client = if track.via_proxy {
-            proxy_http.unwrap_or(direct_http).clone()
-        } else {
-            direct_http.clone()
-        };
-        let url = track.download_url.clone();
-        join_set.spawn(async move {
-            let started = std::time::Instant::now();
-            let mut got: u64 = 0;
-            let mut hit_target = false;
-            let _ = tokio::time::timeout(RACE_PROBE_TIMEOUT, async {
-                let Ok(mut resp) = client.get(&url).send().await else {
-                    return;
-                };
-                if !resp.status().is_success() {
-                    return;
-                }
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    got = got.saturating_add(chunk.len() as u64);
-                    if got >= RACE_PROBE_TARGET_BYTES {
-                        hit_target = true;
-                        break;
-                    }
-                }
-            })
-            .await;
-            (idx, got, started.elapsed().as_millis(), hit_target)
-        });
-    }
-
-    let mut scores: Vec<(usize, u64, u128)> = Vec::with_capacity(tracks.len());
-    while let Some(res) = join_set.join_next().await {
-        if let Ok((idx, got, elapsed_ms, hit_target)) = res {
-            scores.push((idx, got, elapsed_ms));
-            if hit_target {
-                // 已有赛道率先拉满目标字节，立即结束其他慢赛道的试探。
-                join_set.abort_all();
-                break;
-            }
-        }
-    }
-
-    // 为被提前取消的赛道补 0 分，保留它们作为后续兜底顺序。
-    for idx in 0..tracks.len() {
-        if !scores.iter().any(|(i, _, _)| *i == idx) {
-            scores.push((idx, 0, RACE_PROBE_TIMEOUT.as_millis()));
-        }
-    }
-
-    // 优先按吞吐量（bytes / elapsed_ms）与实收字节排序，全为 0 时保持原顺序。
-    scores.sort_by(|a, b| {
-        let bps_a = (a.1 as u128).saturating_mul(1000) / a.2.max(1);
-        let bps_b = (b.1 as u128).saturating_mul(1000) / b.2.max(1);
-        bps_b
-            .cmp(&bps_a)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let summary: Vec<String> = scores
-        .iter()
-        .map(|(idx, got, ms)| {
-            let kb = *got as f64 / 1024.0;
-            let kbps = if *ms > 0 {
-                (*got as f64 / 1024.0) / (*ms as f64 / 1000.0)
-            } else {
-                0.0
-            };
-            format!("{}={kb:.0}KB/{ms}ms({kbps:.0}KB/s)", tracks[*idx].route_label())
-        })
-        .collect();
-    if let Some((best_idx, _, _)) = scores.first() {
-        tracing::info!(
-            winner = %tracks[*best_idx].route_label(),
-            results = %summary.join(", "),
-            "更新包多赛道测速完成，选定最快通道开始下载"
-        );
-    }
-
-    let mut indexed: Vec<Option<DownloadTrack>> = tracks.into_iter().map(Some).collect();
-    let mut ranked = Vec::with_capacity(indexed.len());
-    for (idx, _, _) in scores {
-        if let Some(t) = indexed[idx].take() {
-            ranked.push(t);
-        }
-    }
-    ranked
-}
-
-/// 双源检查并准备更新（兼容单客户端调用与既有单测）。
-#[allow(clippy::too_many_arguments)]
-pub async fn check_and_prepare_update_with_options<F>(
-    http: &reqwest::Client,
-    current_version: &str,
-    platform_key: &str,
-    sources: &[(String, String)],
-    data_root: &Path,
-    install_dir: &Path,
-    can_write_install: bool,
-    on_progress: F,
-) -> anyhow::Result<Option<PreparedUpdate>>
-where
-    F: FnMut(DownloadProgress),
-{
-    check_and_prepare_update_with_routes(
-        http,
-        None,
-        current_version,
-        platform_key,
-        sources,
-        data_root,
-        install_dir,
-        can_write_install,
-        on_progress,
-    )
-    .await
-}
-
-/// 最多 4 赛道（自建/GitHub × 直连/系统代理）检查更新、短时测速选优并单通道流式下载准备更新：
-/// - 并发拉取各赛道清单（单赛道 6 秒超时），汇总可用下载赛道；
-/// - 若存在 ≥ 2 条候选赛道，进行最多 4 秒（或先满 512 KB）的并发短时测速，自动选最快赛道作为主下载通道；
-/// - 若主通道下载中断或校验失败，自动顺延到次优赛道重试；
+/// 从 GitHub Releases 清单检查更新并单通道流式下载准备更新：
 /// - `on_progress` 在下载开始及分块接收时回调（供 UI 展示实时进度条、百分比与悬浮下载速度）；
 /// - 若 `can_write_install` 为真，直接静默原地预替换并返回 `needs_elevation = false`；
 /// - 否则保留解压后的 staging 目录并返回 `needs_elevation = true`。
 #[allow(clippy::too_many_arguments)]
-pub async fn check_and_prepare_update_with_routes<F>(
-    direct_http: &reqwest::Client,
-    proxy_http: Option<&reqwest::Client>,
+pub async fn check_and_prepare_update<F>(
+    http: &reqwest::Client,
     current_version: &str,
     platform_key: &str,
-    sources: &[(String, String)],
+    manifest_url: &str,
     data_root: &Path,
     install_dir: &Path,
     can_write_install: bool,
@@ -866,359 +691,208 @@ pub async fn check_and_prepare_update_with_routes<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    let mut fetch_set: tokio::task::JoinSet<(
-        usize,
-        String,
-        String,
-        bool,
-        Result<Option<(UpdateManifest, UpdateAsset)>, anyhow::Error>,
-    )> = tokio::task::JoinSet::new();
-
-    for (order, (source_name, manifest_url)) in sources.iter().enumerate() {
-        let mut routes: Vec<(bool, reqwest::Client)> = vec![(false, direct_http.clone())];
-        if let Some(proxy) = proxy_http {
-            routes.push((true, proxy.clone()));
-        }
-        for (via_proxy, client) in routes {
-            let source_name = source_name.clone();
-            let manifest_url = manifest_url.clone();
-            let current_ver = current_version.to_string();
-            let plat_key = platform_key.to_string();
-            fetch_set.spawn(async move {
-                let res = match client
-                    .get(&manifest_url)
-                    .timeout(std::time::Duration::from_secs(6))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        match resp.json::<UpdateManifest>().await {
-                            Ok(manifest) => {
-                                if !is_newer_version(&current_ver, &manifest.version) {
-                                    tracing::debug!(
-                                        source = %source_name,
-                                        via_proxy,
-                                        current = %current_ver,
-                                        remote = %manifest.version,
-                                        "当前已是最新版本，无需更新"
-                                    );
-                                    Ok(None)
-                                } else {
-                                    Ok(manifest
-                                        .platforms
-                                        .get(&plat_key)
-                                        .cloned()
-                                        .map(|asset| (manifest, asset)))
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    source = %source_name,
-                                    via_proxy,
-                                    url = %manifest_url,
-                                    error = %err,
-                                    "解析更新清单失败"
-                                );
-                                Err(err.into())
-                            }
-                        }
-                    }
-                    Ok(resp) => {
-                        let status = resp.status();
-                        tracing::debug!(
-                            source = %source_name,
-                            via_proxy,
-                            url = %manifest_url,
-                            %status,
-                            "拉取更新清单返回非成功状态"
-                        );
-                        Err(anyhow::anyhow!("更新源 {source_name} 返回状态 {status}"))
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            source = %source_name,
-                            via_proxy,
-                            url = %manifest_url,
-                            error = %err,
-                            "连接更新源失败"
-                        );
-                        Err(err.into())
-                    }
-                };
-                (order, source_name, manifest_url, via_proxy, res)
-            });
-        }
-    }
-
-    let mut fetched: Vec<(usize, String, String, bool, UpdateManifest, UpdateAsset)> = Vec::new();
-    let mut last_err: Option<anyhow::Error> = None;
-    let mut any_up_to_date = false;
-    while let Some(joined) = fetch_set.join_next().await {
-        if let Ok((order, source_name, manifest_url, via_proxy, res)) = joined {
-            match res {
-                Ok(Some((manifest, asset))) => {
-                    fetched.push((order, source_name, manifest_url, via_proxy, manifest, asset));
-                }
-                Ok(None) => {
-                    any_up_to_date = true;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
-        }
-    }
-
-    if fetched.is_empty() {
-        if any_up_to_date {
-            return Ok(None);
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
+    let source_name = "github".to_string();
+    let manifest_url = manifest_url.trim();
+    if manifest_url.is_empty() {
         return Ok(None);
     }
 
-    // 仅保留所有可用更新源中版本号最高的赛道参与测速，防止缓存滞后的快源把旧版本盖过慢源的新版本。
-    if let Some(best_ver) = fetched
-        .iter()
-        .filter_map(|(_, _, _, _, m, _)| starbridge_protocol::parse_semver_triple(&m.version))
-        .max()
-    {
-        fetched.retain(|(_, _, _, _, m, _)| {
-            starbridge_protocol::parse_semver_triple(&m.version) == Some(best_ver)
-        });
+    let resp = http
+        .get(manifest_url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|err| anyhow::anyhow!("连接 GitHub 更新源失败: {err}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("GitHub 更新源返回状态 {}", resp.status());
+    }
+    let manifest: UpdateManifest = resp
+        .json()
+        .await
+        .map_err(|err| anyhow::anyhow!("解析 GitHub 更新清单失败: {err}"))?;
+
+    if !is_newer_version(current_version, &manifest.version) {
+        tracing::debug!(
+            source = %source_name,
+            current = %current_version,
+            remote = %manifest.version,
+            "当前已是最新版本，无需更新"
+        );
+        return Ok(None);
     }
 
-    fetched.sort_by_key(|(order, _, _, via_proxy, _, _)| (*order, *via_proxy));
+    let Some(asset) = manifest.platforms.get(platform_key).cloned() else {
+        tracing::debug!(
+            source = %source_name,
+            platform = %platform_key,
+            version = %manifest.version,
+            "更新清单中未包含当前平台的安装包"
+        );
+        return Ok(None);
+    };
 
-    // 将拿到的清单组装成下载赛道；同源若只从一条路由拿到清单且存在另一路由，也补齐另一路由参与测速。
-    let mut tracks: Vec<DownloadTrack> = Vec::new();
-    for (_, source_name, manifest_url, via_proxy, manifest, asset) in fetched {
-        let download_url = resolve_download_url(&manifest_url, &asset.url);
-        let push_if_missing = |tracks: &mut Vec<DownloadTrack>, vp: bool| {
-            if !tracks
-                .iter()
-                .any(|t| t.source_name == source_name && t.via_proxy == vp)
-            {
-                tracks.push(DownloadTrack {
-                    source_name: source_name.clone(),
-                    via_proxy: vp,
-                    download_url: download_url.clone(),
-                    manifest: manifest.clone(),
-                    asset: asset.clone(),
-                });
-            }
-        };
-        push_if_missing(&mut tracks, via_proxy);
-        if proxy_http.is_some() {
-            push_if_missing(&mut tracks, !via_proxy);
-        }
-    }
-
-    let ranked_tracks = rank_tracks_by_speed(direct_http, proxy_http, tracks).await;
-
+    let download_url = resolve_download_url(manifest_url, &asset.url);
     let updates_dir = data_root.join("updates");
     tokio::fs::create_dir_all(&updates_dir).await?;
 
-    let mut download_err: Option<anyhow::Error> = None;
-    for track in ranked_tracks {
-        let DownloadTrack {
-            source_name,
-            via_proxy,
-            download_url,
-            manifest,
-            asset,
-        } = track;
-        let http = if via_proxy {
-            proxy_http.unwrap_or(direct_http)
-        } else {
-            direct_http
-        };
-        let expected_total = (asset.size > 0).then_some(asset.size);
-        on_progress(DownloadProgress {
-            version: manifest.version.clone(),
-            source: source_name.clone(),
-            downloaded_bytes: 0,
-            total_bytes: expected_total,
-            progress: expected_total.map(|_| 0),
-            speed_bps: None,
-        });
-        tracing::info!(
-            source = %source_name,
-            via_proxy,
-            version = %manifest.version,
-            url = %download_url,
-            "发现新版本，开始后台静默下载更新包"
-        );
-        let mut resp = match http.get(&download_url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                let err = anyhow::anyhow!(
-                    "从 {source_name} 下载更新包失败: HTTP {}",
-                    r.status()
-                );
-                tracing::warn!(source = %source_name, url = %download_url, error = %err, "下载更新包失败，将尝试备用源");
-                download_err = Some(err);
-                continue;
-            }
-            Err(err) => {
-                let err = anyhow::anyhow!("从 {source_name} 下载更新包失败: {err}");
-                tracing::warn!(source = %source_name, url = %download_url, error = %err, "下载更新包失败，将尝试备用源");
-                download_err = Some(err);
-                continue;
-            }
-        };
-        let total_bytes = resp.content_length().or(expected_total);
-        let mut bytes = Vec::with_capacity(
-            total_bytes
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0)
-                .min(64 * 1024 * 1024),
-        );
-        let started_at = std::time::Instant::now();
-        let mut last_report_at = started_at;
-        let mut last_reported_pct: Option<u8> = Some(0);
-        let mut stream_failed = false;
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    bytes.extend_from_slice(&chunk);
-                    let now_inst = std::time::Instant::now();
-                    let downloaded = bytes.len() as u64;
-                    let pct = total_bytes.filter(|&t| t > 0).map(|t| {
-                        ((downloaded.saturating_mul(100)) / t).min(99) as u8
-                    });
-                    if now_inst.duration_since(last_report_at) >= std::time::Duration::from_millis(300)
-                        || pct != last_reported_pct
-                    {
-                        let elapsed = now_inst.duration_since(started_at).as_secs_f64();
-                        let speed = if elapsed >= 0.1 {
-                            Some((downloaded as f64 / elapsed) as u64)
-                        } else {
-                            None
-                        };
-                        on_progress(DownloadProgress {
-                            version: manifest.version.clone(),
-                            source: source_name.clone(),
-                            downloaded_bytes: downloaded,
-                            total_bytes,
-                            progress: pct,
-                            speed_bps: speed,
-                        });
-                        last_report_at = now_inst;
-                        last_reported_pct = pct;
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    let err = anyhow::anyhow!("读取更新包字节流失败: {err}");
-                    tracing::warn!(source = %source_name, url = %download_url, error = %err, "读取更新包中断，将尝试备用源");
-                    download_err = Some(err);
-                    stream_failed = true;
-                    break;
-                }
-            }
-        }
-        if stream_failed {
-            continue;
-        }
-        if let Some(t) = total_bytes {
-            let elapsed = started_at.elapsed().as_secs_f64();
-            let speed = if elapsed >= 0.05 {
-                Some((bytes.len() as f64 / elapsed) as u64)
+    let expected_total = (asset.size > 0).then_some(asset.size);
+    on_progress(DownloadProgress {
+        version: manifest.version.clone(),
+        source: source_name.clone(),
+        downloaded_bytes: 0,
+        total_bytes: expected_total,
+        progress: expected_total.map(|_| 0),
+        speed_bps: None,
+    });
+    tracing::info!(
+        source = %source_name,
+        version = %manifest.version,
+        url = %download_url,
+        "发现新版本，开始后台静默下载更新包"
+    );
+
+    let mut resp = http
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|err| anyhow::anyhow!("从 GitHub 下载更新包失败: {err}"))?;
+    if !resp.status().is_success() {
+        anyhow::bail!("从 GitHub 下载更新包失败: HTTP {}", resp.status());
+    }
+
+    let total_bytes = resp.content_length().or(expected_total);
+    let mut bytes = Vec::with_capacity(
+        total_bytes
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024),
+    );
+    let started_at = std::time::Instant::now();
+    let mut last_report_at = started_at;
+    let mut last_reported_pct: Option<u8> = Some(0);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| anyhow::anyhow!("读取更新包字节流失败: {err}"))?
+    {
+        bytes.extend_from_slice(&chunk);
+        let now_inst = std::time::Instant::now();
+        let downloaded = bytes.len() as u64;
+        let pct = total_bytes
+            .filter(|&t| t > 0)
+            .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u8);
+        if now_inst.duration_since(last_report_at) >= std::time::Duration::from_millis(300)
+            || pct != last_reported_pct
+        {
+            let elapsed = now_inst.duration_since(started_at).as_secs_f64();
+            let speed = if elapsed >= 0.1 {
+                Some((downloaded as f64 / elapsed) as u64)
             } else {
                 None
             };
             on_progress(DownloadProgress {
                 version: manifest.version.clone(),
                 source: source_name.clone(),
-                downloaded_bytes: bytes.len() as u64,
-                total_bytes: Some(t),
-                progress: Some(100),
+                downloaded_bytes: downloaded,
+                total_bytes,
+                progress: pct,
                 speed_bps: speed,
             });
+            last_report_at = now_inst;
+            last_reported_pct = pct;
         }
-        let actual_sha = sha256_bytes(&bytes);
-        let valid_expected_sha =
-            asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
-        if !valid_expected_sha || !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
-            tracing::warn!(
-                source = %source_name,
-                expected = %asset.sha256,
-                actual = %actual_sha,
-                "更新包 SHA-256 校验失败或清单缺少有效哈希，已拒绝使用"
-            );
-            download_err = Some(anyhow::anyhow!("更新包 SHA-256 校验失败"));
-            continue;
-        }
+    }
 
-        let zip_path = updates_dir.join(format!("{}.zip", manifest.version));
-        tokio::fs::write(&zip_path, &bytes).await?;
-        let staging_dir = updates_dir.join(format!("staging-{}", manifest.version));
-        let zip_for_extract = zip_path.clone();
-        let staging_for_extract = staging_dir.clone();
-        tokio::task::spawn_blocking(move || extract_zip_archive(&zip_for_extract, &staging_for_extract))
-            .await??;
-        let _ = tokio::fs::remove_file(&zip_path).await;
+    if let Some(t) = total_bytes {
+        let elapsed = started_at.elapsed().as_secs_f64();
+        let speed = if elapsed >= 0.05 {
+            Some((bytes.len() as f64 / elapsed) as u64)
+        } else {
+            None
+        };
+        on_progress(DownloadProgress {
+            version: manifest.version.clone(),
+            source: source_name.clone(),
+            downloaded_bytes: bytes.len() as u64,
+            total_bytes: Some(t),
+            progress: Some(100),
+            speed_bps: speed,
+        });
+    }
 
-        let payload_root = find_extracted_payload_root(&staging_dir);
-        #[cfg(target_os = "macos")]
-        if payload_root
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        {
-            let payload_for_sign = payload_root.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                try_resign_macos_app_if_cert_present(&payload_for_sign);
-            })
-            .await;
-        }
-        if can_write_install {
-            let payload_clone = payload_root.clone();
-            let install_clone = install_dir.to_path_buf();
-            let replaced = tokio::task::spawn_blocking(move || {
-                apply_staged_update(&payload_clone, &install_clone)
-            })
-            .await??;
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-            tracing::info!(
-                source = %source_name,
-                version = %manifest.version,
-                replaced,
-                "已在后台完成新版本原地预替换，等待用户点击升级重启或下次启动生效"
-            );
-            return Ok(Some(PreparedUpdate {
-                version: manifest.version,
-                source: source_name,
-                needs_elevation: false,
-                install_dir: install_dir.to_path_buf(),
-                staging_dir: None,
-                cleanup_dir: None,
-            }));
-        }
+    let actual_sha = sha256_bytes(&bytes);
+    let valid_expected_sha =
+        asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_expected_sha || !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
+        tracing::warn!(
+            source = %source_name,
+            expected = %asset.sha256,
+            actual = %actual_sha,
+            "更新包 SHA-256 校验失败或清单缺少有效哈希，已拒绝使用"
+        );
+        anyhow::bail!("更新包 SHA-256 校验失败");
+    }
 
+    let zip_path = updates_dir.join(format!("{}.zip", manifest.version));
+    tokio::fs::write(&zip_path, &bytes).await?;
+    let staging_dir = updates_dir.join(format!("staging-{}", manifest.version));
+    let zip_for_extract = zip_path.clone();
+    let staging_for_extract = staging_dir.clone();
+    tokio::task::spawn_blocking(move || extract_zip_archive(&zip_for_extract, &staging_for_extract))
+        .await??;
+    let _ = tokio::fs::remove_file(&zip_path).await;
+
+    let payload_root = find_extracted_payload_root(&staging_dir);
+    #[cfg(target_os = "macos")]
+    if payload_root
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        let payload_for_sign = payload_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            try_resign_macos_app_if_cert_present(&payload_for_sign);
+        })
+        .await;
+    }
+    if can_write_install {
+        let payload_clone = payload_root.clone();
+        let install_clone = install_dir.to_path_buf();
+        let replaced = tokio::task::spawn_blocking(move || {
+            apply_staged_update(&payload_clone, &install_clone)
+        })
+        .await??;
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
         tracing::info!(
             source = %source_name,
             version = %manifest.version,
-            staging = %payload_root.display(),
-            "安装目录无写入权限，已就绪至临时目录，等待用户点击升级按钮并授权提权"
+            replaced,
+            "已在后台完成新版本原地预替换，等待用户点击升级重启或下次启动生效"
         );
         return Ok(Some(PreparedUpdate {
             version: manifest.version,
             source: source_name,
-            needs_elevation: true,
+            needs_elevation: false,
             install_dir: install_dir.to_path_buf(),
-            staging_dir: Some(payload_root),
-            cleanup_dir: Some(staging_dir),
+            staging_dir: None,
+            cleanup_dir: None,
         }));
     }
 
-    if let Some(err) = download_err {
-        return Err(err);
-    }
-    Ok(None)
+    tracing::info!(
+        source = %source_name,
+        version = %manifest.version,
+        staging = %payload_root.display(),
+        "安装目录无写入权限，已就绪至临时目录，等待用户点击升级按钮并授权提权"
+    );
+    Ok(Some(PreparedUpdate {
+        version: manifest.version,
+        source: source_name,
+        needs_elevation: true,
+        install_dir: install_dir.to_path_buf(),
+        staging_dir: Some(payload_root),
+        cleanup_dir: Some(staging_dir),
+    }))
 }
 
 /// 当安装目录无写权限、用户主动点击升级按钮时，弹出原生提权确认并执行替换。
@@ -1716,6 +1390,7 @@ pub fn setup_macos_local_signing_cert(_current_exe: &Path) -> anyhow::Result<()>
 mod tests {
     use super::*;
     use axum::{Router, routing::get};
+    use starbridge_protocol::UpdateAsset;
     use std::collections::HashMap;
     use std::io::Write;
 
@@ -1735,7 +1410,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dual_source_fallback_and_in_place_pre_replace_work_with_local_mock_server() {
+    async fn github_single_source_in_place_and_elevated_update_work_with_local_mock_server() {
         let temp = std::env::temp_dir().join(format!("starbridge-upd-{}", uuid::Uuid::new_v4()));
         let install_dir = temp.join("install");
         let data_root = temp.join("data");
@@ -1803,21 +1478,17 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        let http = reqwest::Client::new();
-        // 源 1 故意不可达，验证自动回退到源 2
-        let sources = vec![
-            ("server".into(), "http://127.0.0.1:1/api/v1/updates/latest.json".into()),
-            ("github".into(), format!("{base_url}/latest.json")),
-        ];
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let manifest_url = format!("{base_url}/latest.json");
 
         // 1) 有写权限场景：原地预替换，跳过未变化的 tailscaled.exe，旧 client 改名为 .old.*
         let mut saw_downloading = false;
         let mut saw_progress_100 = false;
-        let prepared = check_and_prepare_update_with_options(
+        let prepared = check_and_prepare_update(
             &http,
             "0.3.4",
             "windows-x86_64",
-            &sources,
+            &manifest_url,
             &data_root,
             &install_dir,
             true,
@@ -1870,11 +1541,11 @@ mod tests {
         let ro_install = temp.join("readonly-install");
         fs::create_dir_all(&ro_install).unwrap();
         fs::write(ro_install.join("starbridge-client.exe"), b"old-ro-v0.3.4").unwrap();
-        let elevated = check_and_prepare_update_with_options(
+        let elevated = check_and_prepare_update(
             &http,
             "0.3.4",
             "windows-x86_64",
-            &sources,
+            &manifest_url,
             &data_root,
             &ro_install,
             false,
@@ -1897,6 +1568,21 @@ mod tests {
             fs::read(ro_install.join("starbridge-client.exe")).unwrap(),
             b"new-client-v0.3.5"
         );
+
+        // 3) 已是最新版本时返回 Ok(None)
+        let up_to_date = check_and_prepare_update(
+            &http,
+            "0.3.5",
+            "windows-x86_64",
+            &manifest_url,
+            &data_root,
+            &ro_install,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(up_to_date.is_none());
 
         let _ = fs::remove_dir_all(temp);
     }
@@ -1934,11 +1620,11 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        let err = check_and_prepare_update_with_options(
-            &reqwest::Client::new(),
+        let err = check_and_prepare_update(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
             "0.3.4",
             "windows-x86_64",
-            &[("github".into(), format!("{base_url}/latest.json"))],
+            &format!("{base_url}/latest.json"),
             &data_root,
             &install_dir,
             true,
@@ -1995,116 +1681,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speed_probe_prefers_faster_source_track() {
-        let temp = std::env::temp_dir().join(format!("starbridge-race-upd-{}", uuid::Uuid::new_v4()));
-        let install_dir = temp.join("install");
-        let data_root = temp.join("data");
-        fs::create_dir_all(&install_dir).unwrap();
-        fs::create_dir_all(&data_root).unwrap();
-        fs::write(install_dir.join("starbridge-client.exe"), b"old-v0.3.4").unwrap();
-
-        let zip_bytes = build_test_zip(&[("starbridge-client.exe", b"new-v0.3.5-fast")]);
-        let zip_sha = sha256_bytes(&zip_bytes);
-
-        // 慢源：下载响应人为延迟 1.5s
-        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slow_base = format!("http://{}", slow_listener.local_addr().unwrap());
-        let slow_manifest = UpdateManifest {
-            version: "0.3.5".into(),
-            published_at: String::new(),
-            notes: String::new(),
-            platforms: HashMap::from([(
-                "windows-x86_64".into(),
-                UpdateAsset {
-                    filename: "pkg.zip".into(),
-                    sha256: zip_sha.clone(),
-                    size: zip_bytes.len() as u64,
-                    url: format!("{slow_base}/pkg.zip"),
-                },
-            )]),
-        };
-        let slow_zip = zip_bytes.clone();
-        let slow_router = Router::new()
-            .route(
-                "/latest.json",
-                get(move || async move { axum::Json(slow_manifest.clone()) }),
-            )
-            .route(
-                "/pkg.zip",
-                get(move || {
-                    let data = slow_zip.clone();
-                    async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        data
-                    }
-                }),
-            );
-        tokio::spawn(async move {
-            axum::serve(slow_listener, slow_router).await.unwrap();
-        });
-
-        // 快源：立刻返回
-        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fast_base = format!("http://{}", fast_listener.local_addr().unwrap());
-        let fast_manifest = UpdateManifest {
-            version: "0.3.5".into(),
-            published_at: String::new(),
-            notes: String::new(),
-            platforms: HashMap::from([(
-                "windows-x86_64".into(),
-                UpdateAsset {
-                    filename: "pkg.zip".into(),
-                    sha256: zip_sha,
-                    size: zip_bytes.len() as u64,
-                    url: format!("{fast_base}/pkg.zip"),
-                },
-            )]),
-        };
-        let fast_zip = zip_bytes;
-        let fast_router = Router::new()
-            .route(
-                "/latest.json",
-                get(move || async move { axum::Json(fast_manifest.clone()) }),
-            )
-            .route(
-                "/pkg.zip",
-                get(move || {
-                    let data = fast_zip.clone();
-                    async move { data }
-                }),
-            );
-        tokio::spawn(async move {
-            axum::serve(fast_listener, fast_router).await.unwrap();
-        });
-
-        // 慢源排在前面，测速后应选出排在后面的快源 github
-        let prepared = check_and_prepare_update_with_routes(
-            &reqwest::Client::builder().no_proxy().build().unwrap(),
-            None,
-            "0.3.4",
-            "windows-x86_64",
-            &[
-                ("server".into(), format!("{slow_base}/latest.json")),
-                ("github".into(), format!("{fast_base}/latest.json")),
-            ],
-            &data_root,
-            &install_dir,
-            true,
-            |_| {},
-        )
-        .await
-        .unwrap()
-        .expect("should prepare update");
-
-        assert_eq!(prepared.source, "github");
-        assert_eq!(
-            fs::read(install_dir.join("starbridge-client.exe")).unwrap(),
-            b"new-v0.3.5-fast"
-        );
-        let _ = fs::remove_dir_all(temp);
-    }
-
-    #[tokio::test]
     async fn empty_sha256_manifest_is_rejected() {
         let temp = std::env::temp_dir().join(format!("starbridge-emptysha-{}", uuid::Uuid::new_v4()));
         let install_dir = temp.join("install");
@@ -2138,11 +1714,11 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        let res = check_and_prepare_update_with_options(
-            &reqwest::Client::new(),
+        let res = check_and_prepare_update(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
             "0.3.4",
             "windows-x86_64",
-            &[("github".into(), format!("{base_url}/latest.json"))],
+            &format!("{base_url}/latest.json"),
             &data_root,
             &install_dir,
             true,
@@ -2188,107 +1764,6 @@ mod tests {
         assert!(script.contains("ditto"));
         assert!(script.contains("mv '/Applications/StarBridge.app.old.123' '/Applications/StarBridge.app'"));
         assert!(script.contains("rm -rf '/Applications/StarBridge.app.old.123' '/Applications/StarBridge.app'.old.*"));
-        let _ = fs::remove_dir_all(temp);
-    }
-
-    #[tokio::test]
-    async fn multi_track_prefers_highest_version_and_ignores_other_source_error_when_up_to_date() {
-        let temp = std::env::temp_dir().join(format!("starbridge-ver-race-{}", uuid::Uuid::new_v4()));
-        let install_dir = temp.join("install");
-        let data_root = temp.join("data");
-        fs::create_dir_all(&install_dir).unwrap();
-        fs::create_dir_all(&data_root).unwrap();
-        fs::write(install_dir.join("starbridge-client.exe"), b"old-v0.3.5").unwrap();
-
-        let old_zip = build_test_zip(&[("starbridge-client.exe", b"older-v0.3.6")]);
-        let old_sha = sha256_bytes(&old_zip);
-        let new_zip = build_test_zip(&[("starbridge-client.exe", b"newer-v0.3.7")]);
-        let new_sha = sha256_bytes(&new_zip);
-
-        let fast_old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fast_old_base = format!("http://{}", fast_old_listener.local_addr().unwrap());
-        let fast_old_manifest = UpdateManifest {
-            version: "0.3.6".into(),
-            published_at: String::new(),
-            notes: String::new(),
-            platforms: HashMap::from([(
-                "windows-x86_64".into(),
-                UpdateAsset {
-                    filename: "v036.zip".into(),
-                    sha256: old_sha,
-                    size: old_zip.len() as u64,
-                    url: format!("{fast_old_base}/v036.zip"),
-                },
-            )]),
-        };
-        let r1 = Router::new()
-            .route("/latest.json", get(move || async move { axum::Json(fast_old_manifest.clone()) }))
-            .route("/v036.zip", get(move || { let d = old_zip.clone(); async move { d } }));
-        tokio::spawn(async move { axum::serve(fast_old_listener, r1).await.unwrap(); });
-
-        let slow_new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let slow_new_base = format!("http://{}", slow_new_listener.local_addr().unwrap());
-        let slow_new_manifest = UpdateManifest {
-            version: "0.3.7".into(),
-            published_at: String::new(),
-            notes: String::new(),
-            platforms: HashMap::from([(
-                "windows-x86_64".into(),
-                UpdateAsset {
-                    filename: "v037.zip".into(),
-                    sha256: new_sha,
-                    size: new_zip.len() as u64,
-                    url: format!("{slow_new_base}/v037.zip"),
-                },
-            )]),
-        };
-        let r2 = Router::new()
-            .route("/latest.json", get(move || async move { axum::Json(slow_new_manifest.clone()) }))
-            .route("/v037.zip", get(move || {
-                let d = new_zip.clone();
-                async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    d
-                }
-            }));
-        tokio::spawn(async move { axum::serve(slow_new_listener, r2).await.unwrap(); });
-
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let prepared = check_and_prepare_update_with_routes(
-            &http,
-            None,
-            "0.3.5",
-            "windows-x86_64",
-            &[
-                ("server".into(), format!("{fast_old_base}/latest.json")),
-                ("github".into(), format!("{slow_new_base}/latest.json")),
-            ],
-            &data_root,
-            &install_dir,
-            true,
-            |_| {},
-        )
-        .await
-        .unwrap()
-        .expect("should prepare update");
-        assert_eq!(prepared.version, "0.3.7");
-
-        let res_up_to_date = check_and_prepare_update_with_routes(
-            &http,
-            None,
-            "0.3.6",
-            "windows-x86_64",
-            &[
-                ("server".into(), format!("{fast_old_base}/latest.json")),
-                ("github".into(), format!("{fast_old_base}/nonexistent-404")),
-            ],
-            &data_root,
-            &install_dir,
-            true,
-            |_| {},
-        )
-        .await;
-        assert!(matches!(res_up_to_date, Ok(None)));
         let _ = fs::remove_dir_all(temp);
     }
 
