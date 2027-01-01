@@ -29,6 +29,7 @@ use std::{
 use tokio::sync::{Mutex, Notify, RwLock};
 
 pub mod account;
+pub mod activity;
 pub mod data_directory;
 #[cfg(feature = "desktop")]
 pub mod desktop;
@@ -567,6 +568,17 @@ impl ClientApp {
             idle_restart_app.background_idle_restart_loop().await;
         });
 
+        self.start_watchdog(true);
+    }
+
+    /// CLI-owned networking has no inbound SSH listener, updater or UI.
+    pub fn start_outbound_only(&self) {
+        if !self.tasks_started.swap(true, Ordering::AcqRel) {
+            self.start_watchdog(false);
+        }
+    }
+
+    fn start_watchdog(&self, inbound: bool) {
         let watchdog_app = self.clone();
         tokio::spawn(async move {
             let mut tick_count = 0u64;
@@ -574,6 +586,9 @@ impl ClientApp {
             loop {
                 if watchdog_app.shutting_down.load(Ordering::Acquire) {
                     break;
+                }
+                if inbound {
+                    watchdog_app.ensure_embedded_sshd().await;
                 }
                 watchdog_app.watchdog_step(tick_count).await;
                 tick_count = tick_count.wrapping_add(1);
@@ -598,6 +613,9 @@ impl ClientApp {
     }
 
     async fn is_active_session_token(&self, token: &str) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
         self.inner
             .read()
             .await
@@ -607,8 +625,6 @@ impl ClientApp {
     }
 
     async fn watchdog_step(&self, tick_count: u64) {
-        self.ensure_embedded_sshd().await;
-
         let (session, peer_name, already_bootstrapped, control_url) = {
             let guard = self.inner.read().await;
             (

@@ -4,12 +4,14 @@ StarBridge 是一个极简、免管理员权限、24 小时后台常驻的**异�
 
 既支持在两页式桌面托盘客户端中一键「打开 SSH」唤起系统原生终端，更核心的是为本机 AI Agent（如 Antigravity / Claude / Cursor）提供本地 `starbridge-mcp` 服务，通过自然语言随时安全直连远端电脑执行命令。
 
+**[CLI 与 AI Skill](docs/cli-skill.md)** 支持按需启动出站组网、列出设备、执行远程命令和传输文件。CLI 会复用运行中的客户端。独立启动的组网进程默认空闲 5 分钟后退出。
+
 ## 核心架构与边界
 
 - **只做修路人与管家，不居中转发业务流量**：
   - `starbridge-server`：极简自建账号（Argon2id）、短期单次 Headscale Pre-Auth Key 签发、双层设备命名与备注同步、离线僵尸节点清理网关。
   - 客户端（Tauri 2）：普通用户权限拉起并守护隔离的 `tailscaled`（`--tun=userspace-networking` + 本地动态回环 SOCKS5），无需安装虚拟网卡驱动，不与系统已安装的官方 Tailscale 服务冲突。
-  - `starbridge-mcp`：一方面作为 MCP `stdio` 服务暴露 `list_devices` 与 `ssh_exec`；另一方面通过 `starbridge-mcp proxy %h %p` 充当系统 `ssh` 的 `ProxyCommand` 转接器与**双向「仅限直连」合规熔断器**（敏感设备开启仅限直连后，建连前预打洞 + 传输期每秒直连巡检，确保 0 字节 SSH 业务数据流经公网中转）。
+  - `starbridge-mcp`：一方面作为 MCP `stdio` 服务暴露 `list_remote_devices`、`remote_ssh_exec`、`remote_upload_file` 和 `remote_download_file`；另一方面通过 `starbridge-mcp proxy %h %p` 充当系统 `ssh` 的 `ProxyCommand` 转接器与**双向「仅限直连」合规熔断器**（敏感设备开启仅限直连后，建连前预打洞 + 传输期每秒直连巡检，确保 0 字节 SSH 业务数据流经公网中转）。
 - **完全复用系统原生 SSH**：
   真实数据流直接走 `系统原生 ssh ↔ starbridge-mcp proxy ↔ 本机 tailscaled (SOCKS5) ↔ WireGuard / DERP ↔ 远端系统 sshd (:22)`，直接复用用户本机 `~/.ssh` 密钥、SSH Agent 与 `known_hosts`。
 

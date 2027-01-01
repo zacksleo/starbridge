@@ -722,6 +722,7 @@ pub fn list_active_session_peers(data_root: &Path) -> HashSet<String> {
 
 /// Execute `starbridge-mcp proxy <host> <port>`.
 pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Result<()> {
+    let _activity = crate::activity::Lease::if_managed(data_root)?;
     let runtime = read_runtime_info(data_root).await?;
     let profiles = read_cached_profiles(data_root).await?;
     let tailscale_bin = PathBuf::from(&runtime.tailscale_bin);
@@ -1326,7 +1327,7 @@ pub fn build_scp_args(
     args
 }
 
-async fn execute_file_transfer(
+pub async fn execute_file_transfer(
     data_root: &Path,
     explicit_data_dir: Option<&Path>,
     device: &str,
@@ -1689,6 +1690,14 @@ pub async fn handle_jsonrpc_message(
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+            // Cover setup and gaps between mkdir/scp as well as the proxy stream.
+            let _activity = match crate::activity::Lease::if_managed(data_root) {
+                Ok(lease) => lease,
+                Err(err) => return Some(json!({
+                    "jsonrpc":"2.0", "id":id, "result":{"isError":true,
+                    "content":[{"type":"text", "text":err.to_string()}]}
+                })),
+            };
             let tool_outcome: anyhow::Result<String> = match tool_name {
                 "list_remote_devices" => async {
                     let runtime = read_runtime_info(data_root).await?;

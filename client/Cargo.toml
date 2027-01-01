@@ -27,6 +27,7 @@ os_info = "3"
 portable-pty = "0.9"
 rand.workspace = true
 reqwest.workspace = true
+rpassword = "7.4"
 russh = { version = "0.66", default-features = false, features = ["ring"] }
 russh-sftp = "4.0"
 serde.workspace = true

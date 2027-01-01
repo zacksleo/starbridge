@@ -1,0 +1,7 @@
+[[artifact]]
+name = "tailscale"
+version = "1.106.6"
+platform = "linux-x86_64"
+url = "https://github.com/tailscale/tailscale/archive/refs/tags/v1.106.6.tar.gz"
+sha256 = "cf9175a76c7167d0bd11d95b084cd896925ed04c48536df7031004345362e18d"
+build = "tailscale-go"

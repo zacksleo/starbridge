@@ -1,0 +1,4 @@
+interface:
+  display_name: "StarBridge"
+  short_description: "按需连接已授权的电脑，执行远程命令并通过 SFTP 传输文件"
+  default_prompt: "使用 $starbridge 查看我的在线设备，并检查指定电脑的开发环境。"

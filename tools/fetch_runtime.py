@@ -246,7 +246,7 @@ def build_tailscale_go(unpacked: Path, version: str, platform: str = "darwin-arm
 
     goarch = "amd64" if platform.endswith("x86_64") or platform.endswith("amd64") else "arm64"
     env = os.environ.copy()
-    env["GOOS"] = "darwin"
+    env["GOOS"] = "linux" if platform.startswith("linux-") else "darwin"
     env["GOARCH"] = goarch
     env["CGO_ENABLED"] = "0"
     env["GOTOOLCHAIN"] = "auto"
@@ -256,7 +256,7 @@ def build_tailscale_go(unpacked: Path, version: str, platform: str = "darwin-arm
     for target_name, pkg in (("tailscaled", "./cmd/tailscaled"), ("tailscale", "./cmd/tailscale")):
         dest = out_dir / target_name
         cmd = ["go", "build", "-trimpath", f"-ldflags={ldflags}", "-o", str(dest), pkg]
-        print(f"编译 Tailscale ({target_name}, darwin/{goarch}): {' '.join(cmd)}")
+        print(f"编译 Tailscale ({target_name}, {env['GOOS']}/{goarch}): {' '.join(cmd)}")
         res = subprocess.run(cmd, cwd=source, env=env, capture_output=True, text=True)
         if res.returncode != 0:
             raise SystemExit(f"编译 {target_name} 失败: {(res.stdout + res.stderr)[-2000:]}")
