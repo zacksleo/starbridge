@@ -4,8 +4,9 @@ use crate::{
 };
 use starbridge_protocol::HealthResponse;
 use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
 };
 use tauri::{
     LogicalSize, Manager, RunEvent, Size, WebviewUrl, WebviewWindowBuilder, WindowEvent,
@@ -20,12 +21,77 @@ pub const MIN_LOGICAL_WIDTH: f64 = 400.0;
 pub const MIN_LOGICAL_HEIGHT: f64 = 480.0;
 const MAX_REASONABLE_WIDTH: f64 = 1600.0;
 const MAX_REASONABLE_HEIGHT: f64 = 1400.0;
+/// 主界面隐藏或最小化超过该秒数后销毁 WebView 窗口以释放渲染进程内存（默认 3 分钟）。
+pub const IDLE_WEBVIEW_RELEASE_SECS: u64 = 180;
 
-#[derive(Default)]
 struct DesktopLifecycle {
+    root: PathBuf,
+    tray_available: AtomicBool,
     exit_pending: AtomicBool,
     shutdown_complete: AtomicBool,
     english: AtomicBool,
+    idle_release_gen: AtomicU64,
+}
+
+impl DesktopLifecycle {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            tray_available: AtomicBool::new(false),
+            exit_pending: AtomicBool::new(false),
+            shutdown_complete: AtomicBool::new(false),
+            english: AtomicBool::new(false),
+            idle_release_gen: AtomicU64::new(0),
+        }
+    }
+
+    fn next_idle_release_gen(&self) -> u64 {
+        self.idle_release_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn current_idle_release_gen(&self) -> u64 {
+        self.idle_release_gen.load(Ordering::Acquire)
+    }
+
+    fn cancel_idle_release(&self) {
+        self.idle_release_gen.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ExitRequestedDecision {
+    /// 已完成优雅关闭，允许进程退出。
+    AllowExit,
+    /// 销毁最后一个 WebView 窗口以释放内存，仅阻止自动退出、保持托盘常驻。
+    KeepAliveInTray,
+    /// 用户或系统发起真实退出，阻止立即退出并触发异步优雅关闭。
+    TriggerShutdown,
+}
+
+fn decide_exit_requested(
+    shutdown_complete: bool,
+    exit_pending: bool,
+    tray_alive: bool,
+    has_exit_code: bool,
+) -> ExitRequestedDecision {
+    if shutdown_complete {
+        return ExitRequestedDecision::AllowExit;
+    }
+    if !exit_pending && tray_alive && !has_exit_code {
+        return ExitRequestedDecision::KeepAliveInTray;
+    }
+    ExitRequestedDecision::TriggerShutdown
+}
+
+fn idle_webview_release_duration() -> Duration {
+    let secs = std::env::var("STARBRIDGE_UI_RELEASE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(IDLE_WEBVIEW_RELEASE_SECS);
+    Duration::from_secs(secs)
 }
 
 struct TrayMenuItems {
@@ -92,6 +158,90 @@ fn ensure_valid_window_size(window: &tauri::WebviewWindow, scale_override: Optio
     }
 }
 
+fn create_main_window(
+    handle: &tauri::AppHandle,
+    root: &Path,
+    tray_available: bool,
+    visible: bool,
+) -> tauri::Result<tauri::WebviewWindow> {
+    let window = WebviewWindowBuilder::new(handle, "main", WebviewUrl::App("index.html".into()))
+        .title("StarBridge")
+        .inner_size(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT)
+        .min_inner_size(MIN_LOGICAL_WIDTH, MIN_LOGICAL_HEIGHT)
+        .resizable(false)
+        .visible(visible)
+        .initialization_script(format!(
+            "Object.defineProperty(window, '__STARBRIDGE_TRAY__', {{ value: {tray_available} }});"
+        ))
+        .data_directory(root.join("webview"))
+        .on_navigation(|url| {
+            (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+                || (matches!(url.scheme(), "http" | "https")
+                    && url.host_str() == Some("tauri.localhost"))
+        });
+
+    #[cfg(windows)]
+    let window = window
+        .decorations(false)
+        .shadow(true)
+        .initialization_script(
+            "Object.defineProperty(window, '__STARBRIDGE_FRAMELESS__', { value: true });",
+        );
+
+    #[cfg(target_os = "macos")]
+    let window = window
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(12.0, 20.0))
+        .initialization_script(
+            "Object.defineProperty(window, '__STARBRIDGE_MACOS_OVERLAY__', { value: true });",
+        );
+
+    window.build()
+}
+
+fn schedule_idle_webview_release(handle: &tauri::AppHandle) {
+    let lifecycle = handle.state::<DesktopLifecycle>();
+    if !lifecycle.tray_available.load(Ordering::Acquire)
+        || lifecycle.exit_pending.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let release_gen = lifecycle.next_idle_release_gen();
+    let delay = idle_webview_release_duration();
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let lifecycle = handle.state::<DesktopLifecycle>();
+        if lifecycle.current_idle_release_gen() != release_gen
+            || lifecycle.exit_pending.load(Ordering::Acquire)
+            || !lifecycle.tray_available.load(Ordering::Acquire)
+            || handle.tray_by_id("main").is_none()
+        {
+            return;
+        }
+        let Some(window) = handle.get_webview_window("main") else {
+            return;
+        };
+        let is_hidden = !window.is_visible().unwrap_or(true);
+        let is_minimized = window.is_minimized().unwrap_or(false);
+        if !is_hidden && !is_minimized {
+            return;
+        }
+        tracing::info!(
+            idle_secs = delay.as_secs(),
+            "主界面隐藏/最小化超时，销毁 WebView 窗口以释放渲染内存（后台服务与托盘持续运行）"
+        );
+        if let Err(error) = window.destroy() {
+            tracing::warn!(%error, "销毁空闲 WebView 窗口失败");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        }
+    });
+}
+
 fn hide_main_to_tray(handle: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(window) = handle.get_webview_window("main") {
         window.hide()?;
@@ -100,6 +250,7 @@ fn hide_main_to_tray(handle: &tauri::AppHandle) -> tauri::Result<()> {
     {
         let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
+    schedule_idle_webview_release(handle);
     Ok(())
 }
 
@@ -111,6 +262,8 @@ fn trigger_on_demand_ping(handle: &tauri::AppHandle) {
 }
 
 fn restore_main(handle: &tauri::AppHandle) -> tauri::Result<()> {
+    let lifecycle = handle.state::<DesktopLifecycle>();
+    lifecycle.cancel_idle_release();
     #[cfg(target_os = "macos")]
     {
         let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -120,6 +273,11 @@ fn restore_main(handle: &tauri::AppHandle) -> tauri::Result<()> {
         window.show()?;
         window.unminimize()?;
         window.set_focus()?;
+    } else {
+        let tray_available = lifecycle.tray_available.load(Ordering::Acquire);
+        let window = create_main_window(handle, &lifecycle.root, tray_available, true)?;
+        ensure_valid_window_size(&window, None);
+        let _ = window.set_focus();
     }
     trigger_on_demand_ping(handle);
     Ok(())
@@ -240,10 +398,16 @@ fn client_set_desktop_locale(
 }
 
 #[tauri::command]
-fn client_window_action(window: tauri::WebviewWindow, action: String) -> Result<(), String> {
+fn client_window_action(
+    handle: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<(), String> {
     match action.as_str() {
         "drag" => window.start_dragging(),
-        "minimize" => window.minimize(),
+        "minimize" => window.minimize().inspect(|_| {
+            schedule_idle_webview_release(&handle);
+        }),
         "close" => window.close(),
         _ => return Err("不支持的窗口操作".into()),
     }
@@ -391,7 +555,7 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
     let app_for_exit_hook = app.clone();
     let desktop = tauri::Builder::default()
         .manage(app)
-        .manage(DesktopLifecycle::default())
+        .manage(DesktopLifecycle::new(root.clone()))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -439,6 +603,10 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             }
         }
     };
+    desktop
+        .state::<DesktopLifecycle>()
+        .tray_available
+        .store(tray_available, Ordering::Release);
 
     let start_hidden = minimized && tray_available;
     #[cfg(target_os = "macos")]
@@ -448,41 +616,9 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             .set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
 
-    let window = WebviewWindowBuilder::new(&desktop, "main", WebviewUrl::App("index.html".into()))
-        .title("StarBridge")
-        .inner_size(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT)
-        .min_inner_size(MIN_LOGICAL_WIDTH, MIN_LOGICAL_HEIGHT)
-        .resizable(false)
-        .visible(!start_hidden)
-        .initialization_script(format!(
-            "Object.defineProperty(window, '__STARBRIDGE_TRAY__', {{ value: {tray_available} }});"
-        ))
-        .data_directory(root.join("webview"))
-        .on_navigation(|url| {
-            (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
-                || (matches!(url.scheme(), "http" | "https")
-                    && url.host_str() == Some("tauri.localhost"))
-        });
-
-    #[cfg(windows)]
-    let window = window
-        .decorations(false)
-        .shadow(true)
-        .initialization_script(
-            "Object.defineProperty(window, '__STARBRIDGE_FRAMELESS__', { value: true });",
-        );
-
-    #[cfg(target_os = "macos")]
-    let window = window
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(12.0, 20.0))
-        .initialization_script(
-            "Object.defineProperty(window, '__STARBRIDGE_MACOS_OVERLAY__', { value: true });",
-        );
-
-    window.build()?;
+    // 开机静默启动且托盘可用时延迟创建 WebView 窗口，保持零 UI 渲染内存常驻，点击托盘后再按需拉起。
     if !start_hidden {
+        create_main_window(desktop.handle(), &root, tray_available, true)?;
         trigger_on_demand_ping(desktop.handle());
     }
 
@@ -511,6 +647,24 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
         }
         RunEvent::WindowEvent {
             label,
+            event: WindowEvent::Focused(true),
+            ..
+        } if label == "main" => {
+            handle.state::<DesktopLifecycle>().cancel_idle_release();
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Resized(_),
+            ..
+        } if label == "main" => {
+            if let Some(window) = handle.get_webview_window("main") {
+                if window.is_minimized().unwrap_or(false) {
+                    schedule_idle_webview_release(handle);
+                }
+            }
+        }
+        RunEvent::WindowEvent {
+            label,
             event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
             ..
         } if label == "main" => {
@@ -522,16 +676,24 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
         RunEvent::Reopen { .. } => {
             let _ = restore_main(handle);
         }
-        RunEvent::ExitRequested { api, .. } => {
-            if handle
-                .state::<DesktopLifecycle>()
-                .shutdown_complete
-                .load(Ordering::Acquire)
-            {
-                return;
+        RunEvent::ExitRequested { api, code, .. } => {
+            let lifecycle = handle.state::<DesktopLifecycle>();
+            let decision = decide_exit_requested(
+                lifecycle.shutdown_complete.load(Ordering::Acquire),
+                lifecycle.exit_pending.load(Ordering::Acquire),
+                tray_available && handle.tray_by_id("main").is_some(),
+                code.is_some(),
+            );
+            match decision {
+                ExitRequestedDecision::AllowExit => {}
+                ExitRequestedDecision::KeepAliveInTray => {
+                    api.prevent_exit();
+                }
+                ExitRequestedDecision::TriggerShutdown => {
+                    api.prevent_exit();
+                    request_exit(handle);
+                }
             }
-            api.prevent_exit();
-            request_exit(handle);
         }
         _ => {}
     });
@@ -575,5 +737,49 @@ mod tests {
             corrected_logical_size(f64::NAN, 600.0),
             Some((DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT))
         );
+    }
+
+    #[test]
+    fn exit_requested_keeps_app_alive_when_destroying_idle_webview_in_tray() {
+        // 托盘存活且销毁最后一个空闲 WebView（code=None）时，只阻止退出、不触发 shutdown
+        assert_eq!(
+            decide_exit_requested(false, false, true, false),
+            ExitRequestedDecision::KeepAliveInTray
+        );
+        // 显式退出（带 exit code 或 exit_pending=true 或无托盘）必须走优雅关闭
+        assert_eq!(
+            decide_exit_requested(false, false, true, true),
+            ExitRequestedDecision::TriggerShutdown
+        );
+        assert_eq!(
+            decide_exit_requested(false, true, true, false),
+            ExitRequestedDecision::TriggerShutdown
+        );
+        assert_eq!(
+            decide_exit_requested(false, false, false, false),
+            ExitRequestedDecision::TriggerShutdown
+        );
+        // shutdown 完成后放行真正退出
+        assert_eq!(
+            decide_exit_requested(true, true, true, true),
+            ExitRequestedDecision::AllowExit
+        );
+    }
+
+    #[test]
+    fn idle_release_generation_cancels_stale_timers_on_restore() {
+        let lifecycle = DesktopLifecycle::new(PathBuf::from("test-root"));
+        let g1 = lifecycle.next_idle_release_gen();
+        assert_eq!(lifecycle.current_idle_release_gen(), g1);
+
+        // 恢复窗口后取消旧倒计时，g1 失效
+        lifecycle.cancel_idle_release();
+        assert_ne!(lifecycle.current_idle_release_gen(), g1);
+
+        // 再次隐藏生成新代际 g2
+        let g2 = lifecycle.next_idle_release_gen();
+        assert!(g2 > g1);
+        assert_eq!(lifecycle.current_idle_release_gen(), g2);
+        assert_eq!(IDLE_WEBVIEW_RELEASE_SECS, 180);
     }
 }
