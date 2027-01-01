@@ -4,7 +4,18 @@
 
 ## 安装
 
-选择可信来源、匹配本机系统和架构的 Skill 包。解压后保留完整的 `starbridge/` 目录，放入 AI 客户端的技能目录，例如 `~/.codex/skills/starbridge/`。Windows 使用包内的 `.exe`。已有同名 Skill 时，请先核对安装位置和版本。仓库中的 `skills/starbridge` 仅含说明与界面元数据，二进制由下面的打包流程生成。
+打开 [GitHub Releases](https://github.com/zacksleo/starbridge/releases)，在最新的 **StarBridge Skill** 下下载与本机匹配的 `starbridge-skill-<版本>-<平台>` 压缩包和 `SHA256SUMS`。GitHub 自动生成的 Source code 压缩包不含程序。
+
+| 系统 | Intel 或 AMD 64 位 | ARM 64 位 |
+| --- | --- | --- |
+| Windows | `windows-x86_64.zip` | `windows-arm64.zip` |
+| Linux | `linux-x86_64.tar.gz` | `linux-arm64.tar.gz` |
+| macOS | `darwin-x86_64.tar.gz` | `darwin-arm64.tar.gz` |
+| HarmonyOS PC 终端（实验性） | `ohos-x86_64.tar.gz` | `ohos-arm64.tar.gz` |
+
+macOS 可用 `shasum -a 256 文件名`，Linux 可用 `sha256sum 文件名`，Windows PowerShell 可用 `Get-FileHash 文件名 -Algorithm SHA256`，将输出与同一 Release 的 `SHA256SUMS` 对应行比较。
+
+解压后保留完整的 `starbridge/` 目录，放入 AI 客户端的技能目录，例如 `~/.codex/skills/starbridge/`。Windows 使用包内的 `.exe`。已有同名 Skill 时，请先核对安装位置和版本。仓库中的 `skills/starbridge` 仅含说明与界面元数据，二进制由下面的打包流程生成。
 
 ```text
 starbridge/
@@ -21,6 +32,8 @@ starbridge/
 ```
 
 Skill 自带 CLI、本机配置页、MCP、组网运行时和内置 SSH/SFTP 服务。主控端执行命令和传输文件会调用系统 OpenSSH 的 `ssh` 和支持 SFTP 的 `scp`。运行已构建的包无需 Rust、Go、Python 或 Node.js。AI 使用包内程序的绝对路径，无需修改 PATH。下文用 `starbridge` 简写该路径。
+
+macOS 包未经 Apple 公证。HarmonyOS 包供能执行本地二进制的 PC 终端使用，请按终端的 CPU 架构选择，例如 ARM64 MateBook 使用 `ohos-arm64`。即使终端的 `uname -s` 返回 Linux，也请使用鸿蒙包。鸿蒙包使用 OpenHarmony 原生工具链交叉编译，并携带静态 Go 组网程序，未在真机验证。无需安装 HAP。缺少浏览器启动命令时请在终端完成首次配置。
 
 ## 首次使用
 
@@ -80,6 +93,12 @@ starbridge down
 
 原有 `starbridge-mcp` 的 stdio 协议、四个工具名称与参数保持兼容。单独启动 MCP 不会拉起组网。只用 MCP 的宿主可继续搭配桌面客户端。需要 AI 按需启动时，可先让 Skill 调用 `ensure`，再使用配置了相同数据目录的 MCP。
 
+## 自动发布
+
+[StarBridge Skill 工作流](https://github.com/zacksleo/starbridge/actions/workflows/skill-release.yml) 在 `master` 的客户端、协议、Skill、运行时清单或构建工具变更时运行。它使用独立的 `skill-v<版本>-r<运行编号>` 标签发布，原有桌面与服务端发布流程保持独立。手动运行默认只构建和校验，可在 `master` 上勾选 Publish 发布。单个平台失败时，可以在 Actions 中检查日志并重跑失败任务。仅在八份压缩包全部通过校验后发布。
+
+Windows、Linux、macOS 分别在对应架构的 GitHub 托管运行器上构建，运行 CLI 和 MCP 版本检查并验证首次配置命令。HarmonyOS 使用 Ubuntu 和 OpenHarmony Native SDK，为 `aarch64-unknown-linux-ohos` 和 `x86_64-unknown-linux-ohos` 编译 CLI 和 MCP。鸿蒙流程校验 ELF 架构与动态加载器，运行行为仍需真机验证。
+
 ## 从源码构建
 
 在仓库根目录使用 Rust 1.90+ 和 Python 3.10+。获取源码运行时时还需要 Go。以下以 Apple Silicon 为例。
@@ -90,7 +109,7 @@ python3 tools/fetch_runtime.py --manifest vendor/manifest.darwin-arm64.toml --ou
 python3 tools/package_skill.py
 ```
 
-根据主机选择运行时清单。可用的后缀是 `darwin-arm64`、`darwin-x86_64`、`linux-arm64` 和 `linux-x86_64`。Windows x64 使用 `vendor/manifest.toml`。打包脚本在当前平台运行，校验版本、平台、运行时文件和许可证摘要，将白名单文件打入 `dist/`。使用自定义构建目录时传 `--bin-dir` 和 `--runtime`。开发时可将 `STARBRIDGE_TAILSCALE_DIR` 指向可信运行时绝对路径。
+根据主机选择运行时清单。Windows x64 使用 `vendor/manifest.toml`，其他平台使用 `vendor/manifest.<平台>.toml`，平台名见上表，去掉压缩包扩展名。鸿蒙交叉构建时参照工作流设置 SDK、编译器与 Rust target，并为打包脚本指定 `--target ohos-arm64` 或 `--target ohos-x86_64`。打包脚本校验平台、运行时文件和许可证摘要，将白名单文件打入 `dist/`。使用自定义构建目录时传 `--bin-dir` 和 `--runtime`。开发时可将 `STARBRIDGE_TAILSCALE_DIR` 指向可信运行时绝对路径。
 
 ```sh
 cargo test --locked -p starbridge-client --no-default-features -- --test-threads=1

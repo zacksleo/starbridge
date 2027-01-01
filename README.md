@@ -6,6 +6,8 @@ StarBridge 是一个极简、免管理员权限、24 小时后台常驻的**异�
 
 **[CLI 与 AI Skill](docs/cli-skill.md)** 的构建包自带首次登录引导、组网运行时、SSH/SFTP 和 MCP，两端均可免装桌面应用。主控端按需联网，默认空闲 5 分钟后退出。被控端可显式运行 `starbridge host`。
 
+[下载独立 Skill 包](https://github.com/zacksleo/starbridge/releases/latest) · [选择系统和架构](docs/cli-skill.md#安装) · [查看构建记录](https://github.com/zacksleo/starbridge/actions/workflows/skill-release.yml)
+
 ## 核心架构与边界
 
 - **只做修路人与管家，不居中转发业务流量**：
