@@ -97,7 +97,7 @@ starbridge down
 
 [StarBridge Skill 工作流](https://github.com/zacksleo/starbridge/actions/workflows/skill-release.yml) 在 `master` 的客户端、协议、Skill、运行时清单或构建工具变更时运行。它使用独立的 `skill-v<版本>-r<运行编号>` 标签发布，原有桌面与服务端发布流程保持独立。手动运行默认只构建和校验，可在 `master` 上勾选 Publish 发布。单个平台失败时，可以在 Actions 中检查日志并重跑失败任务。仅在八份压缩包全部通过校验后发布。
 
-Windows、Linux、macOS 分别在对应架构的 GitHub 托管运行器上构建，运行 CLI 和 MCP 版本检查并验证首次配置命令。HarmonyOS 使用 Ubuntu 和 OpenHarmony Native SDK，为 `aarch64-unknown-linux-ohos` 和 `x86_64-unknown-linux-ohos` 编译 CLI 和 MCP。鸿蒙流程校验 ELF 架构与动态加载器，运行行为仍需真机验证。
+Windows、Linux 和 Intel Mac 在对应架构的 GitHub 托管运行器上构建，运行 CLI 和 MCP 版本检查并验证首次配置命令。Apple Silicon 包在 Intel Mac 上交叉编译，目标为 `aarch64-apple-darwin`，打包时检查四个程序的 Mach-O 架构。HarmonyOS 使用 Ubuntu 和 OpenHarmony Native SDK，为 `aarch64-unknown-linux-ohos` 和 `x86_64-unknown-linux-ohos` 编译 CLI 和 MCP。鸿蒙流程校验 ELF 架构与动态加载器，运行行为仍需真机验证。
 
 ## 从源码构建
 

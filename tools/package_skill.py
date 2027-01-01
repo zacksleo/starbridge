@@ -23,7 +23,7 @@ def host():
 
 def package(binaries: Path, runtime: Path, output: Path, target=None) -> Path:
     target = target or host()
-    cross = target.startswith("ohos-")
+    cross = target.startswith("ohos-") or (target == "darwin-arm64" and host() == "darwin-x86_64")
     if target not in skill_release.PLATFORMS or (not cross and target != host()):
         raise ValueError(f"Unsupported build target {target} on {host()}")
     suffix = ".exe" if target.startswith("windows-") else ""
@@ -76,6 +76,6 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--runtime", type=Path, default=ROOT / "state/runtime")
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
-    parser.add_argument("--target", choices=skill_release.PLATFORMS, help="Native or cross-compiled OHOS target")
+    parser.add_argument("--target", choices=skill_release.PLATFORMS, help="Native or cross-compiled ARM Mac / OHOS target")
     args = parser.parse_args()
     print(package(args.bin_dir, args.runtime, args.output, args.target))

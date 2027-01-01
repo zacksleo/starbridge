@@ -44,7 +44,8 @@ jobs:
           - {platform: linux-x86_64, runner: ubuntu-24.04}
           - {platform: linux-arm64, runner: ubuntu-24.04-arm}
           - {platform: darwin-x86_64, runner: macos-15-intel}
-          - {platform: darwin-arm64, runner: macos-15}
+          # Avoid relying on the limited pool of hosted Apple Silicon runners.
+          - {platform: darwin-arm64, runner: macos-15-intel, cross: aarch64-apple-darwin}
           - {platform: ohos-x86_64, runner: ubuntu-24.04, cross: x86_64-unknown-linux-ohos}
           - {platform: ohos-arm64, runner: ubuntu-24.04, cross: aarch64-unknown-linux-ohos}
     runs-on: ${{ matrix.runner }}
@@ -63,7 +64,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install native OpenHarmony SDK
-        if: matrix.cross
+        if: startsWith(matrix.platform, 'ohos-')
         id: sdk
         uses: openharmony-rs/setup-ohos-sdk@cfd996a9cff9e72a7e59827cb5424fcfae4ada3e
         with:
@@ -83,13 +84,15 @@ jobs:
           args=()
           if [[ -n "$CROSS" ]]; then
             rustup target add "$CROSS"
+            args+=(--target "$CROSS")
+          fi
+          if [[ "$PLATFORM" == ohos-* ]]; then
             id=${CROSS//-/_}
             export PATH="$SDK/llvm/bin:$PATH"
             export "CC_$id=$SDK/llvm/bin/$CROSS-clang"
             export "CXX_$id=$SDK/llvm/bin/$CROSS-clang++"
             export "AR_$id=$SDK/llvm/bin/llvm-ar"
             export "CARGO_TARGET_${id^^}_LINKER=$SDK/llvm/bin/$CROSS-clang"
-            args+=(--target "$CROSS")
           fi
           cargo build --release --locked -p starbridge-client --no-default-features --bin starbridge --bin starbridge-mcp "${args[@]}"
       - name: Fetch and verify locked runtime

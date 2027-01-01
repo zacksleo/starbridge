@@ -90,6 +90,14 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_binary(cli, "ohos-x86_64")
 
+    def test_apple_silicon_rejects_intel_macho(self):
+        from skill_release import check_binary
+        intel = bytes.fromhex("cffaedfe07000001")
+        arm = bytes.fromhex("cffaedfe0c000001")
+        check_binary(arm, "darwin-arm64")
+        with self.assertRaises(ValueError):
+            check_binary(intel, "darwin-arm64")
+
     def test_incomplete_set_does_not_get_checksums(self):
         from skill_release import checksums
         with tempfile.TemporaryDirectory() as output:
