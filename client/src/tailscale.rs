@@ -230,7 +230,12 @@ pub fn isolated_paths(root: &Path) -> IsolatedPaths {
     #[cfg(not(windows))]
     {
         let uid = current_uid();
-        let dir = PathBuf::from(format!("/tmp/starbridge-{uid}-{hash8}"));
+        let base = if cfg!(target_env = "ohos") {
+            "/data/storage/el2/base/cache"
+        } else {
+            "/tmp"
+        };
+        let dir = PathBuf::from(base).join(format!("starbridge-{uid}-{hash8}"));
         let sock = dir.join("tailscaled.sock");
         IsolatedPaths {
             state_dir,
@@ -428,6 +433,9 @@ pub fn clear_proxy_env(cmd: &mut Command) {
     ] {
         cmd.env_remove(key);
     }
+    #[cfg(target_env = "ohos")]
+    cmd.env("SSL_CERT_DIR", "/system/etc/security/certificates")
+        .env("TMPDIR", "/data/storage/el2/base/cache");
     cmd.env("NO_PROXY", "*").env("no_proxy", "*");
 }
 
@@ -608,8 +616,10 @@ pub async fn run_tailscale_up(
     peer_name: &str,
 ) -> anyhow::Result<()> {
     let mut cmd = configure_cli_command(tailscale_bin, socket_path);
-    cmd.arg("up")
-        .arg(format!("--login-server={}", control_url.trim()))
+    cmd.arg("up");
+    #[cfg(target_env = "ohos")]
+    cmd.arg("--accept-dns=false");
+    cmd.arg(format!("--login-server={}", control_url.trim()))
         .arg(format!("--auth-key={}", pre_auth_key.trim()))
         .arg(format!("--hostname={}", peer_name.trim()))
         .arg("--accept-routes=false");
@@ -1082,7 +1092,10 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
+            #[cfg(not(target_env = "ohos"))]
             assert!(paths.socket_path.starts_with("/tmp/starbridge-"));
+            #[cfg(target_env = "ohos")]
+            assert!(paths.socket_path.starts_with("/data/storage/el2/base/cache/starbridge-"));
             assert!(paths.socket_path.ends_with("/tailscaled.sock"));
             assert!(
                 paths.socket_path.len() < 104,

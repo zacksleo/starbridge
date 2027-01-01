@@ -327,7 +327,9 @@ fn default_interactive_shell() -> (String, Vec<String>) {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                if Path::new("/bin/zsh").is_file() {
+                if cfg!(target_env = "ohos") {
+                    "/system/bin/sh".into()
+                } else if Path::new("/bin/zsh").is_file() {
                     "/bin/zsh".into()
                 } else {
                     "/bin/sh".into()
@@ -362,7 +364,13 @@ fn build_exec_command(cmd_line: &str) -> Command {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".into());
+            .unwrap_or_else(|| {
+                if cfg!(target_env = "ohos") {
+                    "/system/bin/sh".into()
+                } else {
+                    "/bin/sh".into()
+                }
+            });
         let mut cmd = Command::new(shell);
         cmd.arg("-lc").arg(cmd_line);
         cmd

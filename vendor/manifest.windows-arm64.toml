@@ -1,0 +1,11 @@
+# Windows arm64 运行时锁定清单。
+# 从 Tailscale 官方稳定版 MSI 静态提取原厂签名二进制（tailscaled.exe / tailscale.exe），
+# 并在构建时强制校验 SHA-256 与 Tailscale Inc. 官方 Authenticode 数字签名。
+
+[[artifact]]
+name = "tailscale"
+version = "1.106.6"
+platform = "windows-arm64"
+url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-arm64.msi"
+sha256 = "a1eee062b29e7cb4464e212d29aa7f2c7dad526ba2ac710d1d8070515e0b0e99"
+build = "tailscale-msi"

@@ -70,5 +70,33 @@ class SkillPackageTests(unittest.TestCase):
             self.package()
 
 
+
+class ReleaseTests(unittest.TestCase):
+    def test_matrix_and_locks(self):
+        import skill_release as release
+        self.assertEqual(len(set(release.PLATFORMS)), 8)
+        for target in release.PLATFORMS:
+            self.assertEqual(release.manifest(target)["platform"], target)
+            self.assertIn(target, release.archive_name(target))
+
+    def test_ohos_requires_correct_cpu_and_loader(self):
+        from skill_release import check_binary
+        arm = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\0"
+        check_binary(arm, "ohos-arm64", runtime=True)
+        with self.assertRaises(ValueError):
+            check_binary(arm, "ohos-arm64")
+        cli = arm + b"/lib/ld-musl-aarch64.so.1\0"
+        check_binary(cli, "ohos-arm64")
+        with self.assertRaises(ValueError):
+            check_binary(cli, "ohos-x86_64")
+
+    def test_incomplete_set_does_not_get_checksums(self):
+        from skill_release import checksums
+        with tempfile.TemporaryDirectory() as output:
+            with self.assertRaises(ValueError):
+                checksums(Path(output))
+            self.assertFalse((Path(output) / "SHA256SUMS").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

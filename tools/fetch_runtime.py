@@ -246,7 +246,7 @@ def build_tailscale_go(unpacked: Path, version: str, platform: str = "darwin-arm
 
     goarch = "amd64" if platform.endswith("x86_64") or platform.endswith("amd64") else "arm64"
     env = os.environ.copy()
-    env["GOOS"] = "linux" if platform.startswith("linux-") else "darwin"
+    env["GOOS"] = "linux" if platform.startswith(("linux-", "ohos-")) else "darwin"
     env["GOARCH"] = goarch
     env["CGO_ENABLED"] = "0"
     env["GOTOOLCHAIN"] = "auto"

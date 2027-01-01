@@ -9,7 +9,9 @@ pub struct LocalIdentity {
 }
 
 pub fn os_prefix() -> &'static str {
-    if cfg!(windows) {
+    if cfg!(target_env = "ohos") {
+        "ohos"
+    } else if cfg!(windows) {
         "win"
     } else if cfg!(target_os = "macos") {
         "mac"
@@ -256,6 +258,9 @@ pub fn format_os_info(info: &os_info::Info) -> String {
 
 /// 返回本机缓存的操作系统版本短名称（如 `Windows 11` / `macOS 27` / `Ubuntu 24.04`）。
 pub fn current_os_version() -> String {
+    if cfg!(target_env = "ohos") {
+        return "HarmonyOS".into();
+    }
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED.get_or_init(|| format_os_info(&os_info::get())).clone()
 }

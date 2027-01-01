@@ -1,0 +1,141 @@
+name: StarBridge Skill
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/skill-release.yml
+      - 'Cargo.*'
+      - 'client/**'
+      - 'protocol/**'
+      - 'skills/starbridge/**'
+      - tools/fetch_runtime.py
+      - 'tools/*skill*.py'
+      - 'vendor/manifest*.toml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish all eight archives from master
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skill-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+  RUSTUP_TOOLCHAIN: '1.99.0'
+  CARGO_INCREMENTAL: '0'
+  MACOSX_DEPLOYMENT_TARGET: '12.0'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: windows-x86_64, runner: windows-2022}
+          - {platform: windows-arm64, runner: windows-11-arm}
+          - {platform: linux-x86_64, runner: ubuntu-24.04}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm}
+          - {platform: darwin-x86_64, runner: macos-15-intel}
+          - {platform: darwin-arm64, runner: macos-15}
+          - {platform: ohos-x86_64, runner: ubuntu-24.04, cross: x86_64-unknown-linux-ohos}
+          - {platform: ohos-arm64, runner: ubuntu-24.04, cross: aarch64-unknown-linux-ohos}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      CROSS: ${{ matrix.cross }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install native OpenHarmony SDK
+        if: matrix.cross
+        id: sdk
+        uses: openharmony-rs/setup-ohos-sdk@cfd996a9cff9e72a7e59827cb5424fcfae4ada3e
+        with:
+          version: '6.0'
+          components: native
+      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6
+        if: runner.os != 'Windows'
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build locked headless CLI and MCP
+        env:
+          SDK: ${{ steps.sdk.outputs.ohos_sdk_native }}
+        run: |
+          rm -f .cargo/config.toml
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          args=()
+          if [[ -n "$CROSS" ]]; then
+            rustup target add "$CROSS"
+            id=${CROSS//-/_}
+            export PATH="$SDK/llvm/bin:$PATH"
+            export "CC_$id=$SDK/llvm/bin/$CROSS-clang"
+            export "CXX_$id=$SDK/llvm/bin/$CROSS-clang++"
+            export "AR_$id=$SDK/llvm/bin/llvm-ar"
+            export "CARGO_TARGET_${id^^}_LINKER=$SDK/llvm/bin/$CROSS-clang"
+            args+=(--target "$CROSS")
+          fi
+          cargo build --release --locked -p starbridge-client --no-default-features --bin starbridge --bin starbridge-mcp "${args[@]}"
+      - name: Fetch and verify locked runtime
+        run: |
+          manifest="vendor/manifest.$PLATFORM.toml"
+          if [[ "$PLATFORM" == windows-x86_64 ]]; then manifest=vendor/manifest.toml; fi
+          python tools/fetch_runtime.py --manifest "$manifest"
+      - name: Package and inspect all executables
+        run: |
+          python tools/package_skill.py --target "$PLATFORM" --bin-dir "target/${CROSS:+$CROSS/}release" --output dist/release
+          PYTHONPATH=tools python -c 'import os, skill_release as s; t=os.environ["PLATFORM"]; s.check_archive(s.ROOT/"dist/release"/s.archive_name(t), t)'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: skill-${{ matrix.platform }}
+          path: dist/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: skill-*
+          merge-multiple: true
+          path: dist/release
+      - name: Verify complete set and generate checksums
+        run: |
+          python3 -m unittest discover -s tools -p 'test_package_skill*.py'
+          python3 tools/skill_release.py
+          (cd dist/release && sha256sum -c SHA256SUMS)
+      - name: Publish verified Skill packages
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(PYTHONPATH=tools python3 -c 'import skill_release; print(skill_release.version())')
+          tag="skill-v$version-r$GITHUB_RUN_NUMBER"
+          gh release create "$tag" dist/release/* --target "$GITHUB_SHA" \
+            --title "StarBridge Skill $version (build $GITHUB_RUN_NUMBER)" \
+            --notes-file skills/starbridge-release.md --latest
