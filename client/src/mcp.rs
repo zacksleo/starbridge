@@ -722,6 +722,21 @@ pub fn list_active_session_peers(data_root: &Path) -> HashSet<String> {
 
 /// Execute `starbridge-mcp proxy <host> <port>`.
 pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Result<()> {
+    let stdio = StdioBridge {
+        stdin: tokio::io::stdin(),
+        stdout: tokio::io::stdout(),
+    };
+
+    proxy_stream(data_root, host, port, stdio).await
+}
+
+/// Share peer resolution and the direct-only policy with in-process SSH clients.
+pub(crate) async fn proxy_stream(
+    data_root: &Path,
+    host: &str,
+    port: u16,
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+) -> anyhow::Result<()> {
     let runtime = read_runtime_info(data_root).await?;
     let profiles = read_cached_profiles(data_root).await?;
     let tailscale_bin = PathBuf::from(&runtime.tailscale_bin);
@@ -769,13 +784,12 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
         }
     }
 
-    let mut tcp = connect_via_socks5_ipv4(&runtime.socks5_addr, target_ip, port).await?;
-    let _active_session_guard = acquire_active_session_lock(data_root, &peer.peer_name);
-
-    let mut stdio = StdioBridge {
-        stdin: tokio::io::stdin(),
-        stdout: tokio::io::stdout(),
+    let mut tcp = if crate::tsnet::enabled() {
+        crate::tsnet::connect(target_ip, port).await?
+    } else {
+        connect_via_socks5_ipv4(&runtime.socks5_addr, target_ip, port).await?
     };
+    let _active_session_guard = acquire_active_session_lock(data_root, &peer.peer_name);
 
     let target_peer_name = peer.peer_name.clone();
     let socket_path = runtime.socket_path.clone();
@@ -837,7 +851,7 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
     };
 
     tokio::select! {
-        res = tokio::io::copy_bidirectional(&mut stdio, &mut tcp) => {
+        res = tokio::io::copy_bidirectional(&mut stream, &mut tcp) => {
             let _ = res?;
             Ok(())
         }

@@ -747,3 +747,50 @@ h1, h2, p { margin: 0; }
   box-shadow: 0 4px 14px var(--shadow);
   z-index: 40;
 }
+
+.ssh-command {
+  width: min(640px, 92vw);
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 20px;
+}
+.ssh-command::backdrop { background: rgb(15 23 42 / 40%); }
+.ssh-command header, .ssh-command form > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.ssh-command input { flex: 1; min-width: 0; font-family: monospace; }
+.ssh-command p { color: var(--dim); }
+.ssh-command pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 50vh;
+  user-select: text;
+  background: var(--soft);
+  padding: 12px;
+  border-radius: 8px;
+}
+.ssh-command pre:empty { display: none; }
+
+/* HarmonyOS 2in1 windows can occupy a full desktop or a narrow split view. */
+@media (min-width: 780px) {
+  .ohos .app-header { height: 44px; padding-inline: 22px; }
+  .ohos .self-bar, .ohos .bottom-bar { padding: 14px 22px; }
+  .ohos .device-list { padding: 18px 22px; gap: 12px; }
+  .ohos .peer-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 14px;
+    padding: 18px;
+  }
+  .ohos .peer-actions-bar { gap: 20px; }
+  .ohos .inline-editor { grid-column: 1 / -1; }
+  .ohos .peer-name { font-size: 15px; }
+  .ohos .btn-sm { padding: 7px 12px; font-size: 13px; }
+}

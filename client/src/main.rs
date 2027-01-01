@@ -20,6 +20,12 @@ struct Args {
     /// Run headless local HTTP service without desktop window.
     #[arg(long)]
     headless: bool,
+    /// Run the SSH and MCP networking service without an HTTP listener.
+    #[arg(long, conflicts_with = "headless")]
+    agent: bool,
+    /// Read one JSON LoginForm from stdin before starting the agent.
+    #[arg(long, requires = "agent")]
+    login_stdin: bool,
     /// Start hidden in the system tray (used by OS autostart).
     #[arg(long)]
     minimized: bool,
@@ -57,7 +63,7 @@ fn run() -> anyhow::Result<()> {
             std::time::Duration::from_secs(15),
         );
     }
-    let headless = args.headless || !cfg!(feature = "desktop");
+    let headless = args.agent || args.headless || !cfg!(feature = "desktop");
     let explicit_dir = match &args.data_dir {
         Some(p) => Some(std::path::absolute(p)?),
         None => None,
@@ -68,8 +74,24 @@ fn run() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let app = runtime.block_on(ClientApp::load_with_explicit_dir(root.clone(), explicit_dir))?;
     let _guard = runtime.enter();
+    if args.login_stdin {
+        use std::io::IsTerminal;
+        anyhow::ensure!(!std::io::stdin().is_terminal(), "Pipe the login form via stdin");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let form = serde_json::from_str(&line)?;
+        drop(line);
+        runtime.block_on(app.login(form)).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    }
+    if args.agent {
+        anyhow::ensure!(runtime.block_on(app.snapshot()).logged_in, "Agent login required");
+    }
     app.start_background_tasks();
-    let result = if headless {
+    let result = if args.agent {
+        info!("StarBridge agent started");
+        runtime.block_on(shutdown_signal());
+        Ok(())
+    } else if headless {
         runtime.block_on(serve(&app, args.listen))
     } else {
         #[cfg(feature = "desktop")]

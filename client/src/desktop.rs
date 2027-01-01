@@ -1,8 +1,7 @@
-use crate::{
-    ClientApp, ClientSnapshot, McpConfigPayload,
-    account::{DeleteDeviceForm, LoginForm, OpenSshForm, ProbeForm, RegisterForm, UpdateProfileForm},
-};
-use starbridge_protocol::HealthResponse;
+use crate as client_core;
+use crate::{ClientApp, ClientSnapshot, McpConfigPayload, account::OpenSshForm};
+#[path = "commands.rs"]
+mod commands;
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -360,11 +359,6 @@ fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
 }
 
 #[tauri::command]
-async fn client_version() -> HealthResponse {
-    HealthResponse::ok(env!("CARGO_PKG_VERSION"), false)
-}
-
-#[tauri::command]
 fn client_set_desktop_locale(
     handle: tauri::AppHandle,
     window: tauri::WebviewWindow,
@@ -428,61 +422,6 @@ fn client_set_autostart(handle: tauri::AppHandle, enabled: bool) -> Result<bool,
         manager.disable().map_err(|e| e.to_string())?;
     }
     manager.is_enabled().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn client_state(app: tauri::State<'_, ClientApp>) -> Result<ClientSnapshot, String> {
-    Ok(app.snapshot().await)
-}
-
-#[tauri::command]
-async fn client_probe_server(
-    app: tauri::State<'_, ClientApp>,
-    form: ProbeForm,
-) -> Result<HealthResponse, String> {
-    app.probe_server(form).await.map_err(|e| e.message)
-}
-
-#[tauri::command]
-async fn client_login(
-    app: tauri::State<'_, ClientApp>,
-    form: LoginForm,
-) -> Result<ClientSnapshot, String> {
-    app.login(form).await.map_err(|e| e.message)
-}
-
-#[tauri::command]
-async fn client_register(
-    app: tauri::State<'_, ClientApp>,
-    form: RegisterForm,
-) -> Result<ClientSnapshot, String> {
-    app.register(form).await.map_err(|e| e.message)
-}
-
-#[tauri::command]
-async fn client_logout(app: tauri::State<'_, ClientApp>) -> Result<ClientSnapshot, String> {
-    app.logout().await.map_err(|e| e.message)
-}
-
-#[tauri::command]
-async fn client_update_profile(
-    app: tauri::State<'_, ClientApp>,
-    form: UpdateProfileForm,
-) -> Result<ClientSnapshot, String> {
-    app.update_profile(form).await.map_err(|e| e.message)
-}
-
-#[tauri::command]
-async fn client_delete_device(
-    app: tauri::State<'_, ClientApp>,
-    form: DeleteDeviceForm,
-) -> Result<ClientSnapshot, String> {
-    app.delete_offline_device(form).await.map_err(|e| e.message)
-}
-
-#[tauri::command]
-async fn client_ping_peers(app: tauri::State<'_, ClientApp>) -> Result<ClientSnapshot, String> {
-    Ok(app.probe_online_peers().await)
 }
 
 #[tauri::command]
@@ -562,19 +501,19 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
         ))
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
-            client_version,
+            commands::client_version,
             client_set_desktop_locale,
             client_window_action,
             client_get_autostart,
             client_set_autostart,
-            client_state,
-            client_probe_server,
-            client_login,
-            client_register,
-            client_logout,
-            client_update_profile,
-            client_delete_device,
-            client_ping_peers,
+            commands::client_state,
+            commands::client_probe_server,
+            commands::client_login,
+            commands::client_register,
+            commands::client_logout,
+            commands::client_update_profile,
+            commands::client_delete_device,
+            commands::client_ping_peers,
             client_open_ssh,
             client_ssh_command,
             client_mcp_config,

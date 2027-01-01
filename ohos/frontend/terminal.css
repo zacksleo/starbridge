@@ -1,0 +1,6 @@
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #101720; color: #e3ecf6; }
+main { flex: 1; min-height: 0; padding: 12px; }
+footer { display: flex; align-items: center; gap: 12px; padding: 6px 14px; color: #abbfd8; background: #1b2737; font: 12px system-ui; }
+strong { color: #77ddbc; }
+#size { margin-left: auto; font-family: monospace; white-space: nowrap; }

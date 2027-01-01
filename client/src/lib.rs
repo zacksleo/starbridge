@@ -28,6 +28,9 @@ use std::{
 };
 use tokio::sync::{Mutex, Notify, RwLock};
 
+// HarmonyOS's native CLI and HAP share a Rust target. Only the HAP is sandboxed.
+const HAP: bool = cfg!(all(target_env = "ohos", feature = "ohos"));
+
 pub mod account;
 pub mod data_directory;
 #[cfg(feature = "desktop")]
@@ -35,10 +38,13 @@ pub mod desktop;
 pub mod identity;
 pub mod logging;
 pub mod mcp;
+#[cfg(feature = "ohos")]
+pub mod ohos_ssh;
 pub mod process;
 pub mod secure_store;
 pub mod sshd;
 pub mod tailscale;
+pub mod tsnet;
 pub mod updater;
 
 const CLIENT_HTML: &str = include_str!("../../client-ui/index.html");
@@ -118,6 +124,29 @@ const SELF_OFFLINE_HEAL_THRESHOLD_SECS: u64 = 60;
 const SELF_STARTING_HEAL_THRESHOLD_SECS: u64 = 90;
 const SELF_OFFLINE_HEAL_COOLDOWN_SECS: u64 = 300;
 const SLEEP_JUMP_RESET_SECS: u64 = 20;
+
+/// Compare wall-clock time both across waits and across I/O. Monotonic time may
+/// stop in suspend. A delayed tick only requests a probe, never a blind restart.
+#[derive(Default)]
+struct ResumeRecovery {
+    previous_tick: Option<u64>,
+    resumed_at: Option<u64>,
+}
+
+impl ResumeRecovery {
+    fn tick(&mut self, now: u64) -> bool {
+        let gap = self.previous_tick.replace(now)
+            .is_some_and(|last| now.saturating_sub(last) > SLEEP_JUMP_RESET_SECS);
+        if gap {
+            self.resumed_at = Some(now);
+        }
+        gap
+    }
+
+    fn needs_repair(&self, now: u64, active: bool) -> bool {
+        !active && self.resumed_at.is_some_and(|t| now.saturating_sub(t) >= 12)
+    }
+}
 
 /// 监控 `tailscaled` 是否陷入“进程在跑但长期连不上控制面（Self.Online == false）”或长期卡在 Starting 的假死状态。
 #[derive(Clone, Debug, Default)]
@@ -552,30 +581,48 @@ impl ClientApp {
             return;
         }
 
-        let sshd_app = self.clone();
-        tokio::spawn(async move {
-            sshd_app.ensure_embedded_sshd().await;
-        });
+        if !HAP {
+            let sshd_app = self.clone();
+            tokio::spawn(async move {
+                sshd_app.ensure_embedded_sshd().await;
+            });
+        }
+        if !cfg!(target_env = "ohos") {
+            let updater_app = self.clone();
+            tokio::spawn(async move {
+                updater_app.background_update_loop().await;
+            });
 
-        let updater_app = self.clone();
-        tokio::spawn(async move {
-            updater_app.background_update_loop().await;
-        });
-
-        let idle_restart_app = self.clone();
-        tokio::spawn(async move {
-            idle_restart_app.background_idle_restart_loop().await;
-        });
+            let idle_restart_app = self.clone();
+            tokio::spawn(async move {
+                idle_restart_app.background_idle_restart_loop().await;
+            });
+        }
 
         let watchdog_app = self.clone();
         tokio::spawn(async move {
             let mut tick_count = 0u64;
-            let started = std::time::Instant::now();
+            let mut started = std::time::Instant::now();
+            let mut recovery = ResumeRecovery::default();
             loop {
                 if watchdog_app.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
+                if cfg!(target_env = "ohos") && recovery.tick(starbridge_protocol::now_unix()) {
+                    let mut inner = watchdog_app.inner.write().await;
+                    if inner.session.is_some() {
+                        tracing::info!("HarmonyOS 轮询恢复，刷新组网状态");
+                        inner.ping_probes.clear();
+                        inner.network_state = "reconnecting".into();
+                        inner.control_watchdog.reset();
+                        tick_count = 0;
+                        started = std::time::Instant::now();
+                    }
+                }
                 watchdog_app.watchdog_step(tick_count).await;
+                if recovery.resumed_at.is_some() {
+                    watchdog_app.check_resumed_network(&mut recovery).await;
+                }
                 tick_count = tick_count.wrapping_add(1);
                 // 启动初期尚未组网完成时加快轮询，尽快反映真实状态；稳定后恢复 4 秒一次。
                 let interval = {
@@ -597,6 +644,75 @@ impl ClientApp {
         });
     }
 
+    async fn control_planes_reachable(&self, server: &str, control: &str) -> bool {
+        let server_ok = self.http.get(format!("{server}/api/health"))
+            .timeout(Duration::from_secs(5))
+            .send().await.is_ok_and(|r| r.status().is_success());
+        server_ok && (control.trim().is_empty() || self.http
+            .get(format!("{}/health", control.trim_end_matches('/')))
+            .timeout(Duration::from_secs(5))
+            .send().await.is_ok_and(|r| !r.status().is_server_error()))
+    }
+
+    async fn check_resumed_network(&self, recovery: &mut ResumeRecovery) {
+        let (session, connected, peer_name, control_url, last_heal) = {
+            let inner = self.inner.read().await;
+            let Some(session) = inner.session.clone() else {
+                recovery.resumed_at = None;
+                return;
+            };
+            let connected = inner.network_state == "connected"
+                && inner.live_status.as_ref().and_then(|s| s.self_node.as_ref()).is_some_and(|n| n.online);
+            (session, connected, inner.identity.peer_name.clone(), inner.control_url.clone(),
+                inner.control_watchdog.last_heal_at)
+        };
+        if connected {
+            recovery.resumed_at = None;
+            tracing::info!("HarmonyOS 恢复后节点在线，刷新直连路径");
+            let app = self.clone();
+            tokio::spawn(async move { app.probe_online_peers().await; });
+            return;
+        }
+        let now = starbridge_protocol::now_unix();
+        if last_heal > 0 && now.saturating_sub(last_heal) < SELF_OFFLINE_HEAL_COOLDOWN_SECS {
+            recovery.resumed_at = None;
+            return;
+        }
+        if !recovery.needs_repair(now, self.has_active_connections().await) {
+            return;
+        }
+        // Avoid disrupting direct connections during a service outage.
+        if !self.control_planes_reachable(&session.server_url, &control_url).await
+            || self.has_active_connections().await
+        {
+            return;
+        }
+        let mut sup = self.supervisor.lock().await;
+        if !self.is_active_session_token(&session.access_token).await {
+            recovery.resumed_at = None;
+            return;
+        }
+        recovery.resumed_at = None;
+        tracing::info!("HarmonyOS 网络已恢复，重连本地组网服务");
+        sup.stop().await;
+        if !self.shutting_down.load(Ordering::Acquire)
+            && self.is_active_session_token(&session.access_token).await
+        {
+            if let Err(error) = sup.ensure_running(&peer_name).await {
+                tracing::warn!(%error, "恢复组网失败，将由常规轮询重试");
+            }
+        }
+        drop(sup);
+        {
+            let mut inner = self.inner.write().await;
+            if inner.session.as_ref().is_some_and(|s| s.access_token == session.access_token) {
+                inner.control_watchdog.mark_healed(starbridge_protocol::now_unix());
+                inner.network_state = "reconnecting".into();
+            }
+        }
+        self.wakeup.notify_one();
+    }
+
     async fn is_active_session_token(&self, token: &str) -> bool {
         self.inner
             .read()
@@ -607,7 +723,9 @@ impl ClientApp {
     }
 
     async fn watchdog_step(&self, tick_count: u64) {
-        self.ensure_embedded_sshd().await;
+        if !HAP {
+            self.ensure_embedded_sshd().await;
+        }
 
         let (session, peer_name, already_bootstrapped, control_url) = {
             let guard = self.inner.read().await;
@@ -837,6 +955,9 @@ impl ClientApp {
                 }
             }
             if backend_running && (self_online || has_online_peer) {
+                if HAP && guard.network_state != "connected" {
+                    tracing::info!("HarmonyOS tsnet 已组网");
+                }
                 guard.network_state = "connected".into();
                 guard.last_error = None;
             } else if backend_running && now.saturating_sub(self.started_at_unix) < 60 {
@@ -861,26 +982,8 @@ impl ClientApp {
                 return;
             }
             // 先确认账号控制面与真实 Headscale 控制面本身可达，避免 Headscale 维护期间误杀活跃点对点直连。
-            let server_health_ok = self
-                .http
-                .get(format!("{}/api/health", session.server_url))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success());
-            let control_health_ok = if current_control_url.trim().is_empty() {
-                true
-            } else {
-                let probe_url = format!("{}/health", current_control_url.trim_end_matches('/'));
-                self.http
-                    .get(&probe_url)
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await
-                    .is_ok_and(|r| !r.status().is_server_error())
-            };
-            if server_health_ok
-                && control_health_ok
+            if self.control_planes_reachable(&session.server_url, &current_control_url).await
+                && !self.has_active_connections().await
                 && self.is_active_session_token(&session.access_token).await
             {
                 tracing::warn!(
@@ -2305,6 +2408,22 @@ mod tests {
         assert!(!inner.probing_peers.contains("zack-pc"));
         assert!(!inner.bootstrapped_peers.contains("zack-pc"));
         assert!(inner.bootstrapped_peers.contains("mac"));
+    }
+
+    #[test]
+    fn recovery_waits_for_network_and_never_interrupts_an_active_session() {
+        let mut recovery = ResumeRecovery::default();
+        assert!(!recovery.tick(100));
+        assert!(!recovery.tick(104));
+        assert!(!recovery.tick(99));
+        assert!(recovery.tick(3600));
+        assert!(!recovery.needs_repair(3611, false));
+        assert!(!recovery.needs_repair(3612, true));
+        assert!(recovery.needs_repair(3612, false));
+        assert!(recovery.tick(7200));
+        assert!(!recovery.needs_repair(7201, false));
+        recovery.resumed_at = None;
+        assert!(!recovery.needs_repair(8000, false));
     }
 
     #[test]

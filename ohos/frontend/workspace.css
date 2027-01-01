@@ -1,0 +1,35 @@
+.ohos .peer-buttons { flex-wrap: wrap; }
+.workspace {
+  width: min(1140px, 94vw);
+  height: min(760px, 90vh);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 0;
+}
+.workspace[open] { display: flex; flex-direction: column; }
+.workspace::backdrop { background: rgb(15 23 42 / 45%); }
+.workspace header, .workspace nav, .workspace .file-row {
+  display: flex; align-items: center; gap: 10px;
+}
+.workspace header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.workspace .status { margin-left: auto; color: var(--dim); overflow-wrap: anywhere; }
+.workspace .panes { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; }
+.workspace article { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.workspace article + article { border-left: 1px solid var(--line); }
+.workspace nav, .workspace footer { padding: 10px 14px; background: var(--soft); }
+.workspace nav { min-height: 58px; justify-content: space-between; }
+.workspace nav input { min-width: 0; flex: 1; }
+.workspace .file-list { flex: 1; overflow: auto; padding: 8px 14px; }
+.workspace .file-row { padding: 7px 0; border-bottom: 1px solid var(--line); }
+.workspace .file-row span { flex: 1; overflow-wrap: anywhere; user-select: text; }
+.workspace small, .workspace footer, .workspace .file-list p { color: var(--dim); }
+@media (max-width: 760px) {
+  .workspace .panes { grid-template-columns: 1fr; grid-template-rows: 40% 60%; }
+  .workspace header { flex-wrap: wrap; }
+  .workspace .file-row { gap: 4px; }
+}
+
+.ohos .gear-menu { width: min(290px, 95vw); }
+.ohos .startup-help { font-size: 12px; color: var(--dim); white-space: normal; padding: 0 12px 10px; }

@@ -4,10 +4,12 @@
   const i18n = window.StarBridgeI18n;
   const t = (...args) => i18n.t(...args);
   const hasTauri = Boolean(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+  const isOhos = Boolean(window.__STARBRIDGE_OHOS__);
   const isFrameless = Boolean(window.__STARBRIDGE_FRAMELESS__);
   const isMacOverlay = Boolean(window.__STARBRIDGE_MACOS_OVERLAY__);
   const hasTray = Boolean(window.__STARBRIDGE_TRAY__);
 
+  if (isOhos) document.documentElement.classList.add('ohos');
   if (isFrameless) document.documentElement.classList.add('frameless');
   if (isMacOverlay) document.documentElement.classList.add('macos-overlay');
 
@@ -181,6 +183,7 @@
   }
 
   function syncDesktopLocale() {
+    if (isOhos) return;
     callBackend('client_set_desktop_locale', { locale: i18n.locale() }).catch(() => {});
   }
 
@@ -291,7 +294,7 @@
       <form class="auth-card" data-form="auth" autocomplete="off" novalidate>
         <div class="auth-head">
           <h1>${esc(isReg ? t('注册账号') : t('登录'))}</h1>
-          <p>${esc(t('连接自有控制面，免管理员后台常驻组网'))}</p>
+          <p>${esc(isOhos ? t('后台服务与窗口可独立运行') : t('连接自有控制面，免管理员后台常驻组网'))}</p>
         </div>
         ${errText ? `<div class="alert" role="alert">${esc(errText)}</div>` : ''}
         <div class="field">
@@ -401,13 +404,49 @@
           </div>
           <div class="peer-buttons">
             <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
-            <button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>
-            <button type="button" class="btn btn-sm btn-primary" data-action="open-ssh" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(t('打开 SSH'))}</button>
+            ${isOhos ? '' : `<button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>`}
+            ${isOhos ? `<button class="btn btn-sm" data-action="sftp" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>SFTP</button>
+            <button class="btn btn-sm" data-action="ssh-command" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(t('命令'))}</button>` : ''}
+            <button type="button" class="btn btn-sm btn-primary" data-action="open-ssh" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(isOhos ? t('终端') : t('打开 SSH'))}</button>
           </div>
         </div>
         ${isEditing ? renderInlineEditor(peer.peer_name, !peer.online) : ''}
       </article>`;
     }).join('');
+  }
+
+  function showCommandDialog(peer) {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'ssh-command';
+    dialog.innerHTML = `<form>
+      <header><strong>${esc(t('SSH 命令'))} · ${esc(peer)}</strong>
+        <button class="btn btn-sm" type="button">${esc(t('关闭'))}</button></header>
+      <p>${esc(t('每次执行使用独立会话，最长等待 60 秒'))}</p>
+      <div><input class="inline-input" autofocus required maxlength="8192" autocomplete="off" spellcheck="false" aria-label="${esc(t('SSH 命令'))}">
+        <button class="btn btn-primary" type="submit">${esc(t('执行'))}</button></div>
+      <pre aria-live="polite"></pre>
+    </form>`;
+    const output = dialog.querySelector('pre');
+    const input = dialog.querySelector('input');
+    const run = dialog.querySelector('[type="submit"]');
+    dialog.querySelector('[type="button"]').onclick = () => dialog.close();
+    dialog.onclose = () => dialog.remove();
+    dialog.querySelector('form').onsubmit = async (event) => {
+      event.preventDefault();
+      if (run.disabled || !input.value.trim()) return;
+      run.disabled = true;
+      output.textContent = t('执行中…');
+      try {
+        output.textContent = await callBackend('client_execute_ssh', { peer, command: input.value });
+      } catch (error) {
+        output.textContent = i18n.message(error.message);
+      } finally {
+        run.disabled = false;
+        input.focus();
+      }
+    };
+    document.body.appendChild(dialog);
+    dialog.showModal();
   }
 
   function renderMainPage() {
@@ -427,10 +466,13 @@
     const serverTip = s.server_url ? `${t('服务器地址')}: ${s.server_url}` : t('复制服务器地址');
     const settingsMenuHtml = ui.settingsOpen
       ? `<div class="gear-menu" id="settings-menu" role="menu">
-          <label class="gear-item">
+          ${isOhos ? `<div class="gear-item gear-item-static">
+            <span>${esc(t('窗口开机自启'))}</span>
+            <span>${esc(t(ui.autostart == null ? '未知' : ui.autostart ? '已开启' : '未开启'))}</span>
+          </div><div class="startup-help">${esc(t('设置 → 应用和元服务 → 应用启动管理。被控服务需同时启用系统终端自启动。'))}</div>` : `<label class="gear-item">
             <span>${esc(t('开机自启'))}</span>
             <input id="autostart-toggle" type="checkbox" data-action="toggle-autostart" ${ui.autostart ? 'checked' : ''}>
-          </label>
+          </label>`}
           <div class="gear-item gear-item-static">
             <span>${esc(t('语言'))}</span>
             <span class="gear-lang-pills">
@@ -439,14 +481,14 @@
             </span>
           </div>
           <div class="gear-sep"></div>
-          <button type="button" class="gear-item" data-action="copy-server" title="${esc(serverTip)}">
+          ${isOhos ? '' : `<button type="button" class="gear-item" data-action="copy-server" title="${esc(serverTip)}">
             <span>${esc(t('复制服务器地址'))}</span>
             <span class="gear-item-sub">URL</span>
           </button>
           <button type="button" class="gear-item" data-action="open-logs">
             <span>${esc(t('查看日志'))}</span>
           </button>
-          <div class="gear-sep"></div>
+          <div class="gear-sep"></div>`}
           <button type="button" class="gear-item danger" data-action="logout">
             <span>${esc(t('退出登录'))}</span>
           </button>
@@ -537,7 +579,7 @@
           ${s.macos_local_sign_needed ? `<button type="button" class="btn-sign-hint" data-action="open-local-sign-modal" title="${esc(t('创建一次本机信任证书，避免升级后反复弹出系统授权窗口'))}">${esc(t('配置本机签名'))}</button>` : ''}
         </div>
         <div class="bottom-actions">
-          <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
+          ${isOhos ? esc(t('后台服务与窗口可独立运行')) : `<button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>`}
         </div>
       </footer>
       ${updateModalHtml}
@@ -632,6 +674,7 @@
 
   document.addEventListener('input', (ev) => {
     const target = ev.target;
+    if (target.closest?.('.ssh-command pre')) return;
     if (!(target instanceof HTMLInputElement)) return;
     if (target.closest('[data-form="auth"]')) {
       if (target.name === 'server_url') { ui.authDraft.server_url = target.value; ui.authTouchedUrl = true; }
@@ -655,6 +698,7 @@
 
   document.addEventListener('change', async (ev) => {
     const target = ev.target;
+    if (target.closest?.('.ssh-command pre')) return;
     if (!(target instanceof HTMLInputElement)) return;
     const action = target.dataset.action;
     if (action === 'toggle-autostart') {
@@ -730,6 +774,10 @@
     } else if (action === 'toggle-settings') {
       ui.settingsOpen = !ui.settingsOpen;
       render();
+      if (isOhos && ui.settingsOpen) {
+        ui.autostart = await callBackend('client_get_autostart').catch(() => null);
+        if (ui.settingsOpen) render();
+      }
     } else if (action === 'copy-server') {
       ui.settingsOpen = false;
       render();
@@ -899,6 +947,16 @@
       } catch {
         showToast(t('复制失败，请检查剪贴板权限'));
       }
+    } else if (isOhos && action === 'open-ssh') {
+      try {
+        await callBackend('terminal_open', { peer: actionEl.dataset.peer });
+      } catch (err) {
+        showToast(err.message);
+      }
+    } else if (isOhos && action === 'sftp') {
+      window.StarBridgeWorkspace(actionEl.dataset.peer, callBackend, t);
+    } else if (action === 'ssh-command' && isOhos) {
+      showCommandDialog(actionEl.dataset.peer);
     } else if (action === 'open-ssh') {
       const peerName = actionEl.dataset.peer;
       try {
@@ -937,6 +995,7 @@
       render();
       return;
     }
+    if (ev.target.closest?.('.ssh-command pre')) return;
     if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'a' && !isEditingInput()) {
       ev.preventDefault();
     }
@@ -944,6 +1003,7 @@
 
   document.addEventListener('contextmenu', (ev) => {
     const target = ev.target;
+    if (target.closest?.('.ssh-command pre')) return;
     if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
       ev.preventDefault();
     }
@@ -1071,10 +1131,10 @@
       const [ver, snap, auto] = await Promise.all([
         callBackend('client_version').catch(() => null),
         callBackend('client_state'),
-        callBackend('client_get_autostart').catch(() => false),
+        callBackend('client_get_autostart').catch(() => null),
       ]);
       if (ver && ver.version) ui.version = ver.version;
-      ui.autostart = Boolean(auto);
+      ui.autostart = isOhos ? auto : Boolean(auto);
       applySnapshot(snap);
       render();
       if (!snap.logged_in && snap.server_url) {

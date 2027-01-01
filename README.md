@@ -4,6 +4,8 @@ StarBridge 是一个极简、免管理员权限、24 小时后台常驻的**异�
 
 既支持在两页式桌面托盘客户端中一键「打开 SSH」唤起系统原生终端，更核心的是为本机 AI Agent（如 Antigravity / Claude / Cursor）提供本地 `starbridge-mcp` 服务，通过自然语言随时安全直连远端电脑执行命令。
 
+**HarmonyOS PC 预览版**提供独立 SSH 终端窗口、SFTP 和状态栏托盘。配套终端服务提供被控端 SSH、后台组网、MCP 和可选的 HiShell 启动配置。两者以独立节点登录。详见[构建、安装与功能范围](docs/harmonyos.md)。
+
 ## 核心架构与边界
 
 - **只做修路人与管家，不居中转发业务流量**：
@@ -24,6 +26,7 @@ protocol/     客户端与服务端共享的极简 HTTP DTO 定义
 server/       starbridge-server（账号鉴权、设备属性存储与 Headscale 管理网关）
 client/       桌面托盘客户端核心、用户态 tailscaled 守护引擎与 starbridge-mcp
 client-ui/    内嵌两页式极简界面（中英双语自适应）
+ohos/         HarmonyOS PC 独立 Tauri 工程、ArkTS 入口与进程内 tsnet
 deploy/       Headscale 静态 ACL 模板（deploy/headscale/policy.hujson，按用户隔离且仅放行 tcp:22）
 vendor/       锁定的官方 Tailscale 运行时清单与 SHA-256
 tools/        运行时提取/签名校验脚本、三端打包脚本与自动化测试

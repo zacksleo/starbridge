@@ -1,7 +1,8 @@
 //! User-space isolated `tailscaled` daemon management, `runtime.json` sharing,
 //! `tailscale status --json` parsing, and logout cleanup.
-use crate::{identity, logging, process::ProcessJob, secure_store};
+use crate::{identity, logging, process::ProcessJob, secure_store, tsnet};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use starbridge_protocol::{DeviceProfile, now_unix};
 use std::{
@@ -428,6 +429,8 @@ pub fn clear_proxy_env(cmd: &mut Command) {
     ] {
         cmd.env_remove(key);
     }
+    #[cfg(target_env = "ohos")]
+    cmd.env("SSL_CERT_DIR", "/system/etc/security/certificates");
     cmd.env("NO_PROXY", "*").env("no_proxy", "*");
 }
 
@@ -549,6 +552,9 @@ pub async fn run_tailscale_ping(
     socket_path: &str,
     target_ip: Ipv4Addr,
 ) -> Option<PeerPingProbe> {
+    if tsnet::enabled() {
+        return tsnet::ping(target_ip).await;
+    }
     let mut cmd = configure_cli_command(tailscale_bin, socket_path);
     cmd.arg("ping")
         .arg("--c=1")
@@ -588,6 +594,10 @@ pub async fn query_tailscale_status(
     tailscale_bin: &Path,
     socket_path: &str,
 ) -> anyhow::Result<ParsedTailscaleStatus> {
+    if tsnet::enabled() {
+        let status = tsnet::call(json!({"op":"status"})).await?;
+        return parse_status_json(&serde_json::to_vec(&status)?);
+    }
     let mut cmd = configure_cli_command(tailscale_bin, socket_path);
     cmd.arg("status").arg("--json");
     let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
@@ -607,9 +617,18 @@ pub async fn run_tailscale_up(
     pre_auth_key: &str,
     peer_name: &str,
 ) -> anyhow::Result<()> {
+    if tsnet::enabled() {
+        tsnet::call(json!({
+            "op": "up", "control": control_url, "name": peer_name, "key": pre_auth_key,
+        })).await?;
+        return Ok(());
+    }
     let mut cmd = configure_cli_command(tailscale_bin, socket_path);
-    cmd.arg("up")
-        .arg(format!("--login-server={}", control_url.trim()))
+    cmd.arg("up");
+    if cfg!(target_env = "ohos") {
+        cmd.arg("--accept-dns=false");
+    }
+    cmd.arg(format!("--login-server={}", control_url.trim()))
         .arg(format!("--auth-key={}", pre_auth_key.trim()))
         .arg(format!("--hostname={}", peer_name.trim()))
         .arg("--accept-routes=false");
@@ -631,6 +650,10 @@ pub async fn run_tailscale_set_hostname(
     socket_path: &str,
     hostname: &str,
 ) -> anyhow::Result<()> {
+    if tsnet::enabled() {
+        tsnet::call(json!({"op":"hostname", "name":hostname})).await?;
+        return Ok(());
+    }
     let trimmed = hostname.trim();
     if trimmed.is_empty() {
         anyhow::bail!("hostname 不能为空");
@@ -777,6 +800,14 @@ pub async fn run_tailscale_ping_until_direct(
     socket_path: &str,
     target_ip: Ipv4Addr,
 ) -> anyhow::Result<bool> {
+    if tsnet::enabled() {
+        for _ in 0..5 {
+            if tsnet::ping(target_ip).await.is_some_and(|p| p.mode != "relay") {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
     let mut cmd = configure_cli_command(tailscale_bin, socket_path);
     cmd.arg("ping")
         .arg("--until-direct")
@@ -791,6 +822,10 @@ pub async fn run_tailscale_ping_until_direct(
 }
 
 pub async fn run_tailscale_logout(tailscale_bin: &Path, socket_path: &str) -> anyhow::Result<()> {
+    if tsnet::enabled() {
+        tsnet::call(json!({"op":"logout"})).await?;
+        return Ok(());
+    }
     let mut cmd = configure_cli_command(tailscale_bin, socket_path);
     cmd.arg("logout");
     let _ = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
@@ -885,6 +920,17 @@ impl TailscaleSupervisor {
     /// Ensure `tailscaled` is alive; spawn (or respawn with exponential backoff) if exited,
     /// wait for local IPC socket readiness, and atomically publish `<DataDir>/runtime.json`.
     pub async fn ensure_running(&mut self, self_peer_name: &str) -> anyhow::Result<TailscaleRuntimeInfo> {
+        if tsnet::enabled() {
+            if let Some(info) = &self.runtime_info {
+                if info.self_peer_name == self_peer_name {
+                    return Ok(info.clone());
+                }
+            }
+            let info = tsnet::initialize(&self.paths.state_dir, self_peer_name).await?;
+            write_runtime_info(&self.root, &info).await?;
+            self.runtime_info = Some(info.clone());
+            return Ok(info);
+        }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(None) => {
@@ -1040,6 +1086,9 @@ impl TailscaleSupervisor {
     }
 
     pub async fn stop(&mut self) {
+        if tsnet::enabled() && self.runtime_info.is_some() {
+            let _ = tsnet::call(json!({"op":"stop"})).await;
+        }
         self.stop_watch_ipn().await;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
@@ -1047,7 +1096,7 @@ impl TailscaleSupervisor {
         }
         self.runtime_info = None;
         let _ = tokio::fs::remove_file(self.root.join(RUNTIME_JSON_FILE)).await;
-        if let Some(sock_dir) = &self.paths.unix_socket_dir {
+        if !tsnet::enabled() && let Some(sock_dir) = &self.paths.unix_socket_dir {
             let _ = tokio::fs::remove_dir_all(sock_dir).await;
         }
     }

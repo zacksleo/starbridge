@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "starbridge-ohos"
+version = "0.3.10"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[build-dependencies]
+tauri-build = { git = "https://github.com/richerfu/tauri", rev = "c818cc1de4eae70a14273cf8a4f81283987a42b7" }
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+starbridge-client = { path = "../client", default-features = false, features = ["ohos"] }
+starbridge-protocol = { path = "../protocol" }
+tauri = { git = "https://github.com/richerfu/tauri", rev = "c818cc1de4eae70a14273cf8a4f81283987a42b7", default-features = false, features = ["wry", "custom-protocol"] }
+napi-ohos = { version = "1.1", features = ["tokio_rt"] }
+napi-derive-ohos = "1.1"
+
+[profile.dev]
+debug = 0
