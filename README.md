@@ -4,7 +4,7 @@ StarBridge 是一个极简、免管理员权限、24 小时后台常驻的**异�
 
 既支持在两页式桌面托盘客户端中一键「打开 SSH」唤起系统原生终端，更核心的是为本机 AI Agent（如 Antigravity / Claude / Cursor）提供本地 `starbridge-mcp` 服务，通过自然语言随时安全直连远端电脑执行命令。
 
-**[CLI 与 AI Skill](docs/cli-skill.md)** 的构建包自带首次登录引导、组网运行时、SSH/SFTP 和 MCP，两端均可免装桌面应用。主控端按需联网，默认空闲 5 分钟后退出。被控端可显式运行 `starbridge host`。
+**[CLI 与 AI Skill](docs/cli-skill.md)** 的构建包自带首次登录引导、组网运行时、SSH/SFTP 和 MCP，两端均可免装桌面应用。已安装并启动的桌面端向 AI 宿主提供健康 MCP 时，Skill 优先复用；否则同一次操作改走内置 CLI。主控端按需联网，默认空闲 5 分钟后退出。被控端可显式运行 `starbridge host`。
 
 [下载独立 Skill 包](https://github.com/zacksleo/starbridge/releases/latest) · [选择系统和架构](docs/cli-skill.md#安装) · [查看构建记录](https://github.com/zacksleo/starbridge/actions/workflows/skill-release.yml)
 

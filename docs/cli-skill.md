@@ -93,6 +93,8 @@ starbridge down
 
 原有 `starbridge-mcp` 的 stdio 协议、四个工具名称与参数保持兼容。单独启动 MCP 不会拉起组网。只用 MCP 的宿主可继续搭配桌面客户端。需要 AI 按需启动时，可先让 Skill 调用 `ensure`，再使用配置了相同数据目录的 MCP。
 
+Skill 会先检查 AI 宿主已经连接的 MCP。若 `starbridge-mcp` 初始化成功、协议兼容，并完整提供 `list_remote_devices`、`remote_ssh_exec`、`remote_upload_file`、`remote_download_file`，设备发现、远程命令和文件传输优先复用该连接。电脑未安装或未启动 StarBridge、宿主未连接 MCP、握手失败、协议不兼容或工具不完整时，改用包内 CLI。同一次操作不会并行提交到 MCP 和 CLI；MCP 调用在远端结果未知时，应先检查现场再决定是否通过 CLI 重试。`status`、`setup`、`doctor`、`ensure`、`host` 和 `down` 属于 CLI 管理命令。
+
 ## 自动发布
 
 [StarBridge Skill 工作流](https://github.com/zacksleo/starbridge/actions/workflows/skill-release.yml) 在 `master` 的客户端、协议、Skill、运行时清单或构建工具变更时运行。它使用独立的 `skill-v<版本>-r<运行编号>` 标签发布，原有桌面与服务端发布流程保持独立。手动运行默认只构建和校验，可在 `master` 上勾选 Publish 发布。单个平台失败时，可以在 Actions 中检查日志并重跑失败任务。仅在八份压缩包全部通过校验后发布。
