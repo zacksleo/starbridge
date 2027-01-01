@@ -1,10 +1,11 @@
 //! Standalone, outbound-only CLI. Uses the same data directory and tools as MCP.
 mod service;
+mod setup;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
-use starbridge_client::{ClientApp, account::LoginForm, data_directory, mcp, sshd, tailscale};
+use starbridge_client::{activity, data_directory, mcp, sshd, tailscale};
 use std::{
     io::IsTerminal,
     path::{Path, PathBuf},
@@ -31,21 +32,16 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
     timeout: u64,
     #[command(subcommand)]
-    action: Action,
+    action: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
-    /// Sign in once and store the encrypted session. No inbound service is started.
-    Login {
-        #[arg(long)]
-        server: String,
-        #[arg(long)]
-        username: String,
-        /// Read one password line from a pipe instead of prompting at the terminal.
-        #[arg(long)]
-        password_stdin: bool,
-    },
+    /// Configure API address, account and password locally.
+    #[command(visible_alias = "login")]
+    Setup(setup::Options),
+    /// Accept authorized inbound SSH/SFTP in the foreground until Ctrl+C.
+    Host,
     /// Inspect the active client without starting or extending its lifetime.
     Status,
     /// Inspect runtime and OpenSSH availability without starting networking.
@@ -116,53 +112,30 @@ fn exit_code(code: Option<i32>, timed_out: bool) -> u8 {
 async fn run(cli: Cli) -> Result<(Value, u8)> {
     let explicit = cli.data_dir.as_ref().map(std::path::absolute).transpose()?;
     let root = data_directory::resolve_root(explicit.clone())?;
-    // prepare() sets private permissions. Never adopt an unrelated project directory.
-    if explicit.is_some()
-        && matches!(cli.action, Action::Login { .. } | Action::Worker)
-        && root.exists()
-    {
-        ensure!(
-            root.join("instance.lock").is_file() || std::fs::read_dir(&root)?.next().is_none(),
-            "请指定专用的私有数据目录"
-        );
-    }
+    let action = match cli.action {
+        Some(action) => action,
+        None if !cli.json && std::io::stdin().is_terminal() && setup::required(&root).await => {
+            Action::Setup(setup::Options::default())
+        }
+        None => Action::Status,
+    };
     let dir = explicit.as_deref();
     let ok = |value| Ok((value, 0));
-    match cli.action {
+    match action {
         Action::Worker => {
             // Internal child only. Never look for runtimes in a task's working directory.
             ensure!(
                 root.join("session.enc").is_file(),
                 "请先运行 starbridge login"
             );
+            setup::check_directory(&root)?;
             service::runtime_dir()?;
             service::worker(&root, cli.idle_secs).await?;
             return ok(Value::Null);
         }
-        Action::Login {
-            server,
-            username,
-            password_stdin,
-        } => {
-            let _instance = data_directory::prepare(Some(root.clone()))?;
-            let password = if password_stdin {
-                ensure!(!std::io::stdin().is_terminal(), "请通过管道传递密码");
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                line.trim_end_matches(['\r', '\n']).to_owned()
-            } else {
-                rpassword::prompt_password("StarBridge password: ")?
-            };
-            let app = ClientApp::load(root).await?;
-            let snapshot = app
-                .login(LoginForm {
-                    server_url: server,
-                    username,
-                    password,
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
-            return ok(json!({"logged_in":snapshot.logged_in}));
+        Action::Setup(options) => {
+            setup::configure(&root, options).await?;
+            return ok(json!({"logged_in":true,"setup_required":false}));
         }
         Action::Status => return ok(service::status(&root).await?),
         Action::Doctor => {
@@ -182,9 +155,36 @@ async fn run(cli: Cli) -> Result<(Value, u8)> {
         _ => {}
     }
 
+    if activity::locked(&root, setup::SETUP_LOCK)? {
+        return Ok((
+            json!({"code":"setup_pending","error":"请先完成已打开的本机配置"}),
+            1,
+        ));
+    }
+    if setup::required(&root).await {
+        if activity::locked(&root, "instance.lock")? {
+            return Ok((
+                json!({"code":"client_login_required","error":"当前数据目录正在使用，请先在原客户端登录或退出该客户端"}),
+                1,
+            ));
+        }
+        if cli.json || !std::io::stdin().is_terminal() {
+            return Ok((
+                json!({"code":"setup_required","setup_required":true,
+                "error":"请通过 starbridge setup --browser 配置接口地址、账号和密码，或在本机终端运行 starbridge login"}),
+                1,
+            ));
+        }
+        setup::configure(&root, setup::Options::default()).await?;
+    }
+    if matches!(action, Action::Host) {
+        service::host(&root).await?;
+        return ok(json!({"stopped":true}));
+    }
+
     let (_lease, (rt, state)) = service::ensure_network(&root, cli.idle_secs, cli.timeout).await?;
-    let upload = matches!(cli.action, Action::Push { .. });
-    match cli.action {
+    let upload = matches!(action, Action::Push { .. });
+    match action {
         Action::Ensure => ok(
             json!({"ready":true, "managed_by_cli":starbridge_client::activity::locked(&root,starbridge_client::activity::OWNER)?}),
         ),

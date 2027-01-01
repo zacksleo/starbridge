@@ -35,7 +35,8 @@ fn ready(state: &ParsedTailscaleStatus) -> bool {
 }
 
 pub async fn status(root: &Path) -> Result<Value> {
-    let running = locked(root, INSTANCE)?;
+    let pending = locked(root, super::setup::SETUP_LOCK)?;
+    let running = !pending && locked(root, INSTANCE)?;
     let managed = locked(root, OWNER)?;
     let state = if running {
         network(root).await.ok()
@@ -46,7 +47,10 @@ pub async fn status(root: &Path) -> Result<Value> {
         "running":running, "managed_by_cli":managed,
         "ready":state.as_ref().is_some_and(|(_,s)| ready(s)),
         "backend":state.map(|(_,s)|s.backend_state),
-        "session_saved":root.join("session.enc").is_file()
+        "session_saved":root.join("session.enc").is_file(),
+        "setup_required":super::setup::required(root).await,
+        "setup_pending":pending,
+        "hosting":locked(root,"cli-host.lock")?
     }))
 }
 
@@ -190,7 +194,10 @@ async fn wait_for_idle(root: &Path, idle: Duration) -> Result<File> {
         if last_use.replace(stamp) != Some(stamp) {
             since = Instant::now();
         }
-        if root.join(STOP).exists() || since.elapsed() >= idle {
+        if root.join(STOP).exists()
+            || !root.join("session.enc").is_file()
+            || since.elapsed() >= idle
+        {
             if mcp::list_active_session_peers(root).is_empty() {
                 return Ok(gate);
             }
@@ -221,5 +228,31 @@ pub async fn worker(root: &Path, idle: u64) -> Result<()> {
     drop(directory);
     drop(owner);
     drop(gate?);
+    Ok(())
+}
+
+/// Only an explicit foreground host can accept inbound connections.
+pub async fn host(root: &Path) -> Result<()> {
+    runtime_dir()?;
+    super::setup::check_directory(root)?;
+    let _directory = data_directory::prepare(Some(root.to_owned()))?;
+    let host_lock = activity::open_lock(root, "cli-host.lock")?;
+    let app = ClientApp::load(root.to_owned()).await?;
+    ensure!(app.snapshot().await.logged_in, "请先运行 starbridge setup");
+    app.start_cli_host().await?;
+    host_lock.try_lock()?;
+    eprintln!("已启用被控 SSH/SFTP，正在组网。按 Ctrl+C 停止。");
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _=tokio::signal::ctrl_c()=>{},
+            _=term.recv()=>{},
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    app.shutdown().await;
     Ok(())
 }

@@ -578,6 +578,15 @@ impl ClientApp {
         }
     }
 
+    /// Explicit foreground host, without an updater or management HTTP endpoint.
+    pub async fn start_cli_host(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.tasks_started.swap(true, Ordering::AcqRel), "客户端已经启动");
+        self.ensure_embedded_sshd().await;
+        anyhow::ensure!(self.sshd.lock().await.is_some(), "无法开启被控 SSH，请检查端口占用和密钥权限");
+        self.start_watchdog(true);
+        Ok(())
+    }
+
     fn start_watchdog(&self, inbound: bool) {
         let watchdog_app = self.clone();
         tokio::spawn(async move {

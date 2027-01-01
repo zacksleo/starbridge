@@ -46,6 +46,11 @@ def package(binaries: Path, runtime: Path, output: Path) -> Path:
             shutil.copy2(binaries / exe.name, exe)
             if subprocess.check_output([str(exe), "--version"], text=True, timeout=10).strip() != f"{name} {version}":
                 raise ValueError(f"Unexpected binary version for {name}")
+        # Prevent packaging an older CLI with the same version but no setup wizard.
+        help_text = subprocess.check_output([str(dist / ("starbridge" + suffix)), "setup", "--help"],
+                                            text=True, timeout=10)
+        if "--browser" not in help_text:
+            raise ValueError("Missing bundled StarBridge setup wizard")
         for filename in ("tailscale" + suffix, "tailscaled" + suffix, "LICENSE"):
             dest = rt / filename
             shutil.copy2(runtime / filename, dest)

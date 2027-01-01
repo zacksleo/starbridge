@@ -36,10 +36,12 @@ class SkillPackageTests(unittest.TestCase):
         (self.bin / "logs").mkdir()
         (self.bin / "config.json").write_text("private")
 
-    def package(self):
+    def package(self, wizard=True):
         version = fetch_runtime.load_toml(package_skill.ROOT / "Cargo.toml")["workspace"]["package"]["version"]
 
         def output(cmd, **kwargs):
+            if "setup" in cmd:
+                return "setup --browser" if wizard else "setup"
             return f"{Path(cmd[0]).stem} {version}\n"
 
         with patch.object(package_skill, "host", return_value=self.target), \
@@ -57,6 +59,10 @@ class SkillPackageTests(unittest.TestCase):
         self.assertEqual({f.name for f in (skill / "bin/runtime").iterdir()},
                          set(self.tools + ["runtime-manifest.json", "LICENSE"]))
         self.assertFalse((skill / "bin/config.json").exists())
+
+    def test_rejects_stale_cli_without_wizard(self):
+        with self.assertRaisesRegex(ValueError, "wizard"):
+            self.package(wizard=False)
 
     def test_rejects_modified_runtime(self):
         (self.rt / self.tools[0]).write_bytes(b"modified")

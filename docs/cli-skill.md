@@ -1,6 +1,6 @@
 # StarBridge CLI 与 AI Skill
 
-CLI 能按需建立本机的出站连接。使用已有桌面客户端时，它复用当前登录身份和网络。没有客户端运行时，它可以单独启动用户态组网进程，无需打开窗口。对端需要已有在线、允许远程访问的 StarBridge 客户端。
+**两端都可以直接使用构建好的 Skill 包，无需安装 StarBridge 桌面应用。** 主控端按需联网，被控端可以运行包内的 `host` 命令。已有桌面客户端的用户可以继续使用原有登录身份和网络。
 
 ## 安装
 
@@ -20,19 +20,30 @@ starbridge/
         └── runtime-manifest.json
 ```
 
-本机还需系统 OpenSSH 的 `ssh` 和支持 SFTP 的 `scp`。下文假定已将 Skill 的 `bin` 加入当前终端的 PATH，也可以使用完整路径。桌面应用与 CLI 的可执行文件可能同名。
+Skill 自带 CLI、本机配置页、MCP、组网运行时和内置 SSH/SFTP 服务。主控端执行命令和传输文件会调用系统 OpenSSH 的 `ssh` 和支持 SFTP 的 `scp`。运行已构建的包无需 Rust、Go、Python 或 Node.js。AI 使用包内程序的绝对路径，无需修改 PATH。下文用 `starbridge` 简写该路径。
 
 ## 首次使用
 
+直接对 AI 说「用 StarBridge 列出我的在线设备」。首次使用或会话失效时，Skill 会引导你在本机浏览器填写以下信息，登录成功后继续原任务。
+
+1. **接口地址**填写 StarBridge 服务端的完整 URL，建议使用 HTTPS。Headscale 地址由服务端自动返回。
+2. **账号**填写已有的 StarBridge 用户名。
+3. **密码**只在本机配置页或自己的终端输入，无需发到聊天里。
+
+![StarBridge 本机首次配置页](skill-setup.png)
+
+配置页由包内 CLI 提供，只监听本机回环地址，登录成功、取消或等待 5 分钟后关闭。登录凭证加密保存到用户私有目录。Skill 不保存明文密码。会话有效时直接复用。
+
+没有图形界面时，在解压后的 `starbridge` 目录执行以下命令。Windows 使用 `bin\starbridge.exe`。
+
 ```sh
-starbridge doctor --json
-starbridge status --json
-# 仅首次使用或登录过期时，由用户在本机交互输入密码
-starbridge login --server https://your-server.example.com --username USER
-starbridge devices --json
+./bin/starbridge setup
+./bin/starbridge devices --json
 ```
 
-登录使用现有的加密会话存储。不要把口令写入 Skill 或命令行。自动化环境可以通过安全的管道向 `login --password-stdin` 传一行口令。登录需要独占数据目录。已登录的桌面客户端可直接执行 `devices`。
+直接运行 `./bin/starbridge` 或在交互终端首次执行需要组网的命令，也会依次询问三项信息。密码输入不回显。自动化调用可以使用 `login --server URL --username USER --password-stdin` 从安全管道读取一行密码。
+
+`status --json` 中的 `setup_required` 表示需要配置，`setup_pending` 表示已有配置正在进行。非交互任务缺少会话时返回 `code=setup_required`。AI 执行 `setup --browser --json` 后等待用户完成配置。登录需要独占数据目录。
 
 默认使用当前用户的 StarBridge 数据目录。用 `--data-dir` 可选择独立、可信的私有目录，首次登录时选空目录。此后每条命令和相应的 MCP 配置都应指向同一目录。不要使用从远端获取的项目目录或复制其他机器的登录数据。
 
@@ -55,11 +66,17 @@ starbridge down
 - `push` 与 `pull` 使用与 MCP 相同的 SFTP 通道。目录加 `-r`。远端路径格式为 `设备:路径`，路径含空格时整体加引号。传输超时默认 120 秒，上限 600 秒。检查 `ok` 和退出码。同名文件可能被覆盖，先确认目标路径。
 - `ssh` 连接交互式终端，仅用于人工会话。AI 应使用 `exec`。保留双向直连限制、主机密钥校验和设备身份验证。
 
+## 让另一台电脑接受连接
+
+在被控电脑上解压相应平台的包，打开终端，进入 `starbridge` 目录后执行 `./bin/starbridge host`。首次使用同样会提示配置。使用同一账号登录两端。保持该终端和电脑在线，主控端即可按设备名发起 SSH 和 SFTP。
+
+仅在确实需要作为被控端时使用 `host`。授权的设备可用当前用户权限执行命令和读写文件。此模式在前台运行，按 Ctrl+C 停止。它不受空闲退出计时器控制。若同一目录已有按需进程，请先等待空闲退出或运行 `down`。已有桌面客户端提供入站服务时，无需再运行 `host`。
+
 ## 进程与 MCP
 
-新启动的 CLI 进程仅负责出站组网，不启用被控 SSH、管理 HTTP 或自动更新。默认空闲 300 秒后退出，保留登录和组网状态。`--idle-secs` 范围为 1 至 86400，首次启动时生效。并发请求复用一个实例，任务、代理连接和本包的 MCP 调用期间暂缓退出。进程崩溃会释放文件锁。已建立的连接还受原有活跃会话检测保护。
+按需启动的 CLI 进程仅负责出站组网，不启用被控 SSH、管理 HTTP 或自动更新。默认空闲 300 秒后退出，保留登录和组网状态。`--idle-secs` 范围为 1 至 86400，首次启动时生效。并发请求复用一个实例，任务、代理连接和本包的 MCP 调用期间暂缓退出。进程崩溃会释放文件锁。已建立的连接还受原有活跃会话检测保护。
 
-`down` 只能停止当前目录中空闲的 CLI 组网进程。它不会注销账号、终止其他用户的进程或关闭桌面窗口。切换回同一目录的桌面客户端前，等待 CLI 空闲退出或手动运行 `down`。作为被控端的电脑应继续运行原有客户端。
+`down` 只能停止当前目录中空闲的 CLI 组网进程。它不会注销账号、终止其他用户的进程或关闭桌面窗口。切换回同一目录的桌面客户端前，等待 CLI 空闲退出或手动运行 `down`。
 
 原有 `starbridge-mcp` 的 stdio 协议、四个工具名称与参数保持兼容。单独启动 MCP 不会拉起组网。只用 MCP 的宿主可继续搭配桌面客户端。需要 AI 按需启动时，可先让 Skill 调用 `ensure`，再使用配置了相同数据目录的 MCP。
 
@@ -78,6 +95,8 @@ python3 tools/package_skill.py
 ```sh
 cargo test --locked -p starbridge-client --no-default-features -- --test-threads=1
 python3 -m unittest discover -s tools -p 'test_*.py'
+# 安装 Playwright 和 Chromium 后，验证浏览器首次配置流程
+cargo test --locked -p starbridge-client --no-default-features --bin starbridge -- --ignored
 ```
 
 Unix 进程测试使用本地模拟控制面和组网运行时。额外的 OpenSSH 往返测试需要隔离的 known_hosts 环境，在临时系统账号或容器内运行 `cargo test --locked -p starbridge-client --no-default-features --test cli -- --ignored`。测试仅将回环流量接入临时的内置 SSH 服务器。

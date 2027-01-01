@@ -40,7 +40,10 @@ impl Drop for Profile {
 #[tokio::test]
 async fn no_login_no_background_service_and_no_desktop_takeover() {
     let p = Profile::new();
-    assert_eq!(p.call(&["status"], 0).await["running"], false);
+    let status = p.call(&["status"], 0).await;
+    assert_eq!(status["running"], false);
+    assert_eq!(status["setup_required"], true);
+    assert_eq!(p.call(&["devices"], 1).await["code"], "setup_required");
     assert!(
         p.call(&["ensure"], 1).await["error"]
             .as_str()
@@ -107,7 +110,7 @@ mod unix {
             .unwrap();
         assert_eq!(
             result(child.wait_with_output().await.unwrap(), 0),
-            json!({"logged_in":true})
+            json!({"logged_in":true,"setup_required":false})
         );
         assert!(
             !String::from_utf8_lossy(&fs::read(p.0.join("session.enc")).unwrap())
@@ -283,4 +286,19 @@ mod unix {
         ssh.stop();
         wait_stopped(&p).await;
     }
+}
+
+#[tokio::test]
+async fn expired_session_requires_setup_and_status_is_read_only() {
+    use starbridge_client::secure_store::{self, SavedSession};
+    let p = Profile::new();
+    let session = SavedSession {
+        server_url: "http://127.0.0.1".into(),
+        username: "test".into(),
+        access_token: "invalid-fixture".into(),
+        expires_at: 1,
+    };
+    secure_store::save_session(&p.0, &session).await.unwrap();
+    assert_eq!(p.call(&["status"], 0).await["setup_required"], true);
+    assert!(p.0.join("session.enc").exists());
 }

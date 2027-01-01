@@ -181,12 +181,26 @@ pub async fn save_session(root: &Path, session: &SavedSession) -> anyhow::Result
     write_secret(root, SESSION_SLOT, &encoded).await
 }
 
-pub async fn load_session(root: &Path) -> anyhow::Result<Option<SavedSession>> {
+async fn read_session(root: &Path) -> anyhow::Result<Option<SavedSession>> {
     let Some(bytes) = read_secret(root, SESSION_SLOT).await? else {
         return Ok(None);
     };
     let session: SavedSession = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("本地会话数据解析失败，请重新登录"))?;
+    Ok(Some(session))
+}
+
+/// Probe without deleting credentials or changing the active profile.
+pub async fn has_valid_session(root: &Path) -> anyhow::Result<bool> {
+    Ok(read_session(root)
+        .await?
+        .is_some_and(|s| s.expires_at == 0 || s.expires_at > starbridge_protocol::now_unix()))
+}
+
+pub async fn load_session(root: &Path) -> anyhow::Result<Option<SavedSession>> {
+    let Some(session) = read_session(root).await? else {
+        return Ok(None);
+    };
     if session.expires_at > 0 && session.expires_at <= starbridge_protocol::now_unix() {
         let _ = clear_session(root).await;
         return Ok(None);
